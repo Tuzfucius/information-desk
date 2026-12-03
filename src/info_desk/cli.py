@@ -258,7 +258,13 @@ def main() -> None:
                 raise SystemExit(1)
             return
         if args.command == "serve":
-            serve(service, profile=args.profile, aihot_enabled=settings.aihot_enabled)
+            # The stdio server and its HTTP connection pool share one event loop.
+            # Transfer cleanup ownership before running so an error cannot close it twice.
+            server_client, client = client, None
+            _run_and_close(
+                serve(service, profile=args.profile, aihot_enabled=settings.aihot_enabled),
+                server_client,
+            )
             return
         if args.command == "aihot":
             tool_argument_builders = {

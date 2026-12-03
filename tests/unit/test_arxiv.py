@@ -9,8 +9,8 @@ from info_desk.sources.arxiv import ArxivAdapter
 from info_desk.sources.base import AdapterError
 
 ATOM = """<?xml version='1.0' encoding='UTF-8'?>
-<feed xmlns='http://www.w3.org/2005/Atom' xmlns:arxiv='http://arxiv.org/schemas/atom'>
-  <arxiv:totalResults>1</arxiv:totalResults>
+<feed xmlns='http://www.w3.org/2005/Atom' xmlns:opensearch='http://a9.com/-/spec/opensearch/1.1/'>
+  <opensearch:totalResults>1</opensearch:totalResults>
   <entry>
     <id>http://arxiv.org/abs/2401.00001v2</id>
     <title>  Reliable   Agents </title>
@@ -45,6 +45,8 @@ async def test_arxiv_discovery_parses_metadata_and_builds_next_offset() -> None:
     assert page.records[0].metadata["pdf_url"] == "https://arxiv.org/pdf/2401.00001"
     assert page.records[0].extracted_links[0]["url"] == "https://github.com/example/agent"
     assert page.page_complete is True
+    assert page.source_response_incomplete is False
+    assert page.warnings == []
     assert requests[0].url.params["start"] == "0"
     assert 'all:"robotics"' in requests[0].url.params["search_query"]
 
@@ -53,8 +55,8 @@ async def test_arxiv_discovery_parses_metadata_and_builds_next_offset() -> None:
 async def test_arxiv_discovery_paginates_and_reports_missing_total_as_incomplete() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.params["start"] == "0":
-            return httpx.Response(200, text=ATOM.replace("<arxiv:totalResults>1</arxiv:totalResults>", "<arxiv:totalResults>3</arxiv:totalResults>"), request=request)
-        return httpx.Response(200, text=ATOM.replace("<arxiv:totalResults>1</arxiv:totalResults>", ""), request=request)
+            return httpx.Response(200, text=ATOM.replace("<opensearch:totalResults>1</opensearch:totalResults>", "<opensearch:totalResults>3</opensearch:totalResults>"), request=request)
+        return httpx.Response(200, text=ATOM.replace("<opensearch:totalResults>1</opensearch:totalResults>", ""), request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         adapter = ArxivAdapter(client, page_size=1)

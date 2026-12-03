@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
 from types import SimpleNamespace
+
+import pytest
 
 from info_desk import cli
 from info_desk.config import Settings
@@ -147,3 +150,39 @@ def test_aihot_cli_uses_the_shared_client_and_prints_json(tmp_path, monkeypatch,
         ("init", "https://aihot.news/api/mcp", 18),
         ("call", "aihot_get_hot_topics", {"limit": 2}),
     ]
+
+
+def test_cli_init_supports_socks_proxy_without_network(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "socks5://127.0.0.1:1")
+    result = _run(tmp_path / "socks-home", "init")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["ok"] is True
+
+
+@pytest.mark.parametrize("serve_raises", [False, True])
+def test_stdio_closes_http_client_once_on_server_loop(monkeypatch, tmp_path, serve_raises) -> None:
+    calls = []
+
+    class FakeClient:
+        async def aclose(self):
+            calls.append(("close", asyncio.get_running_loop()))
+
+    async def fake_serve(*_args, **_kwargs):
+        calls.append(("serve", asyncio.get_running_loop()))
+        if serve_raises:
+            raise RuntimeError("stdio failure")
+
+    monkeypatch.setattr(cli, "load_settings", lambda _path: Settings(home=tmp_path))
+    monkeypatch.setattr(
+        cli, "create_application", lambda **_kwargs: (object(), object(), FakeClient())
+    )
+    monkeypatch.setattr(cli, "serve", fake_serve)
+    monkeypatch.setattr(sys, "argv", ["info-desk", "serve"])
+    if serve_raises:
+        with pytest.raises(RuntimeError, match="stdio failure"):
+            cli.main()
+    else:
+        cli.main()
+
+    assert [event for event, _ in calls] == ["serve", "close"]
+    assert calls[0][1] is calls[1][1]

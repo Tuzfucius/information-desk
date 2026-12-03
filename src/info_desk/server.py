@@ -244,16 +244,16 @@ def create_server(
     return server
 
 
-def serve(
+async def serve(
     service: Any,
     *,
     profile: str = "standard",
     aihot_enabled: bool = False,
     aihot_client_factory: Any = None,
 ) -> None:
-    create_server(
+    await create_server(
         service,
         profile=profile,
         aihot_enabled=aihot_enabled,
         aihot_client_factory=aihot_client_factory,
-    ).run(transport="stdio")
+    ).run_stdio_async()

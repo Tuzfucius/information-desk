@@ -325,20 +325,34 @@ def _compatible_schema(name: str, schema: Any) -> bool:
     expected = EXPECTED_SCHEMAS[name]
     if not isinstance(schema, dict) or schema.get("type") != "object":
         return False
-    if set(schema.get("properties", {})) != set(expected["properties"]):
+    properties = schema.get("properties", {})
+    if not isinstance(properties, dict):
         return False
-    if set(schema.get("required", [])) != set(expected["required"]):
+    required = schema.get("required", [])
+    if not isinstance(required, list) or not all(isinstance(field, str) for field in required):
+        return False
+    if set(required) != set(expected["required"]):
+        return False
+    expected_fields = set(expected["properties"])
+    extra_fields = set(properties) - expected_fields
+    if extra_fields and (
+        extra_fields != {"lang"}
+        or name not in AIHOT_TOOL_NAMES[:7]
+        or not _matches_field_schema(properties["lang"], _OPTIONAL_LANGUAGE_SCHEMA)
+    ):
         return False
     if schema.get("additionalProperties", False) is not False:
         return False
-    for field, expected_field in expected["properties"].items():
-        actual = schema["properties"].get(field)
-        if not isinstance(actual, dict):
-            return False
-        for key, value in expected_field.items():
-            if actual.get(key) != value:
-                return False
-    return True
+    return all(
+        _matches_field_schema(properties.get(field), expected_field)
+        for field, expected_field in expected["properties"].items()
+    )
+
+
+def _matches_field_schema(actual: Any, expected: dict[str, Any]) -> bool:
+    return isinstance(actual, dict) and all(
+        actual.get(key) == value for key, value in expected.items()
+    )
 
 
 def _exception_tree(error: BaseException):
@@ -366,6 +380,9 @@ def _map_remote_error(
                 "UPSTREAM_UNAVAILABLE", "AIHOT is temporarily unavailable.", retryable=True
             )
     for cause in _exception_tree(error):
+        # The streamable HTTP SDK may wrap a local contract error in a task group.
+        if isinstance(cause, InfoDeskError):
+            return cause
         response = getattr(cause, "response", None)
         status = getattr(response, "status_code", None)
         headers = getattr(response, "headers", {})
@@ -429,6 +446,9 @@ def _field(
     return output
 
 
+# Upstream adds this optional localization hint to news tools. The local
+# contract remains unchanged, and the remote Chinese default still applies.
+_OPTIONAL_LANGUAGE_SCHEMA = _field("string", enum=["zh", "en"], default="zh", has_default=True)
 _CATEGORY = _field(
     "string", enum=["ai-models", "ai-products", "industry", "paper", "tip", "opinion"]
 )

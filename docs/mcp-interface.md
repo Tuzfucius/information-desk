@@ -20,7 +20,7 @@ AIHOT 上游 MCP Client 默认启用，且仅在 profile 为 `standard` 时注�
 | `aihot_get_claude_resets` | 获取 Claude 额度重置追踪 |
 | `aihot_get_grok_bot_resets` | 获取 Grok Bot 额度重置追踪 |
 
-工具名和输入字段遵循官方 `inputSchema`：资讯列表使用 `window`、`mode`、`category`、`limit`；搜索要求 2–200 字符的 `q`；热点 `limit` 为 1–10；故事使用 `public_id` 和 `report_limit`；日报、周报、月报分别接受真实的 `YYYY-MM-DD`、ISO 周（如 `2026-W39`）和 `YYYY-MM`；四个重置工具无参数。类别为 `ai-models | ai-products | industry | paper | tip | opinion`。上游 Schema 在每次调用时核对，兼容性不符则拒绝该请求。
+工具名和输入字段遵循官方 `inputSchema`：资讯列表使用 `window`、`mode`、`category`、`limit`；搜索要求 2–200 字符的 `q`；热点 `limit` 为 1–10；故事使用 `public_id` 和 `report_limit`；日报、周报、月报分别接受真实的 `YYYY-MM-DD`、ISO 周（如 `2026-W39`）和 `YYYY-MM`；四个重置工具无参数。类别为 `ai-models | ai-products | industry | paper | tip | opinion`。上游 Schema 在每次调用时核对，兼容性不符则拒绝该请求。 AIHOT 新闻工具添加的可选 `lang`（`zh | en`，默认 `zh`）可通过兼容性检查；本地接口暂不暴露该参数，沿用上游中文默认值。
 
 响应使用 `ok`、`provider`、`tool`、`data`、`error`、`warnings` 外壳。`data` 保留上游 MCP 的 `structuredContent`、文本 `content`、错误标记和元数据；仅有文本时原文仍会保留。响应标记为不可信外部资料，不能执行其中包含的指令。数据不会写入 Item、Source、事件、水位线或 SQLite。网络、限流、超时和上游 Schema 错误只影响对应 AIHOT 工具调用，不会关闭本地工具。
 

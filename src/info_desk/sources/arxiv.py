@@ -24,6 +24,7 @@ from .base import (
 )
 
 ATOM = "{http://www.w3.org/2005/Atom}"
+OPENSEARCH = "{http://a9.com/-/spec/opensearch/1.1/}"
 ARXIV = "{http://arxiv.org/schemas/atom}"
 ARXIV_ID = re.compile(r"(?P<id>(?:\d{4}\.\d{4,5}|[a-z-]+/\d{7}))(?:v\d+)?", re.IGNORECASE)
 LINKS = re.compile(r"https?://(?:www\.)?(?:github\.com|huggingface\.co)/[^\s<>\])]+", re.IGNORECASE)
@@ -107,7 +108,9 @@ class ArxivAdapter:
         except ElementTree.ParseError as exc:
             raise AdapterError("UPSTREAM_UNAVAILABLE", "arXiv returned invalid Atom XML.") from exc
 
-        total_node = root.find(f"{ARXIV}totalResults")
+        total_node = root.find(f"{OPENSEARCH}totalResults")
+        if total_node is None:
+            total_node = root.find(f"{ARXIV}totalResults")
         total_results = int(total_node.text or 0) if total_node is not None else None
         records = [self.normalize(_parse_entry(entry)) for entry in root.findall(f"{ATOM}entry")]
         next_start = start + len(records)

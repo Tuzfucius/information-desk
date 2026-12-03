@@ -316,3 +316,45 @@ async def test_all_eleven_named_tools_reach_the_mock_upstream() -> None:
         result = await server.call_tool(name, values)
         assert result.structured_content["ok"] is True
     assert [name for name, _args in upstream.calls] == list(AIHOT_TOOL_NAMES)
+
+
+@pytest.mark.asyncio
+async def test_client_accepts_optional_upstream_language_without_forwarding_it() -> None:
+    expected = EXPECTED_SCHEMAS["aihot_get_latest"]
+    upstream = FakeUpstream(schemas={
+        "aihot_get_latest": {
+            "required": expected["required"],
+            "properties": {
+                **expected["properties"],
+                "lang": {"type": "string", "enum": ["zh", "en"], "default": "zh"},
+            },
+        }
+    })
+    response = await AIHOTClient(session_factory=lambda: upstream).call_tool(
+        "aihot_get_latest", {"limit": 1}
+    )
+    assert response.ok is True
+    assert upstream.calls == [("aihot_get_latest", {"window": "24h", "mode": "selected", "limit": 1})]
+
+
+@pytest.mark.asyncio
+async def test_sdk_exception_group_does_not_hide_schema_drift() -> None:
+    class GroupedUpstream(FakeUpstream):
+        async def __aexit__(self, _kind, error, _traceback):
+            if error is not None:
+                raise ExceptionGroup("SDK task group", [error])
+
+    expected = EXPECTED_SCHEMAS["aihot_get_latest"]
+    upstream = GroupedUpstream(schemas={
+        "aihot_get_latest": {
+            "required": ["lang"],
+            "properties": {
+                **expected["properties"],
+                "lang": {"type": "string", "enum": ["zh", "en"], "default": "zh"},
+            },
+        }
+    })
+    with pytest.raises(InfoDeskError) as error:
+        await AIHOTClient(session_factory=lambda: upstream).call_tool("aihot_get_latest", {})
+    assert error.value.code == "AIHOT_COMPATIBILITY_ERROR"
+    assert upstream.calls == []
