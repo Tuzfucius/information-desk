@@ -78,3 +78,26 @@ async def test_invalid_service_output_is_an_internal_error_not_user_input_error(
 def test_server_rejects_unknown_profile() -> None:
     with pytest.raises(ValueError, match="profile"):
         create_server(FakeService(), profile="unsafe")
+
+
+async def test_explicit_arxiv_category_mcp_input_preserves_scope() -> None:
+    class CapturingService(FakeService):
+        async def fetch_updates(self, request):
+            self.request = request
+            return await super().fetch_updates(request)
+
+    service = CapturingService()
+    server = create_server(service)
+    result = await server.call_tool("fetch_updates", {
+        "days": 4, "feeds": ["arxiv"], "arxiv_submission_categories": ["cs.RO"]
+    })
+    assert result.structured_content["ok"]
+    assert service.request.arxiv_submission_categories == ["cs.RO"]
+
+    for invalid in (
+        {"feeds": ["hf_papers"], "arxiv_submission_categories": ["cs.RO"]},
+        {"feeds": ["arxiv"], "arxiv_submission_categories": ["cs.RO OR all:*"]},
+        {"feeds": ["arxiv"], "arxiv_submission_categories": ["cs.RO", "cs.RO"]},
+    ):
+        result = await server.call_tool("fetch_updates", invalid)
+        assert result.structured_content["error"]["code"] == "INVALID_ARGUMENT"

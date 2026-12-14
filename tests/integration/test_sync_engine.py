@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+
+import httpx
 
 from info_desk.contracts import FetchRequest
 from info_desk.exceptions import ValidationError
 from info_desk.resolver import IdentityResolver
+from info_desk.service import InformationService
 from info_desk.sources.base import AdapterError, CandidateSource, PageResult
 from info_desk.sync_engine import SyncEngine
 from info_desk.watch_refresh import WatchRefresher
@@ -290,3 +293,58 @@ async def test_watch_phase_has_reserved_budget_after_discovery_timeout(settings,
     assert result["jobs"][0]["error_code"] == "UPSTREAM_TIMEOUT"
     assert result["watch_refresh"]["last_status"] == "success"
     assert result["watch_refresh"]["checked"] == 1
+
+
+async def test_hf_http_400_on_latest_day_preserves_previous_dates(
+    settings, repository, monkeypatch
+) -> None:
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 3, 6, tzinfo=tz)
+
+    monkeypatch.setattr("info_desk.sync_engine.datetime", FixedDatetime)
+    settings.enabled_feeds = ["hf_papers"]
+    dates: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        date = request.url.params["date"]
+        dates.append(date)
+        if len(dates) == 3:
+            return httpx.Response(400, json={"error": "date partition unavailable"})
+        published = datetime.fromisoformat(date).replace(tzinfo=UTC) + timedelta(hours=12)
+        return httpx.Response(200, json=[{
+            "paper": {
+                "id": f"2601.{len(dates):05d}",
+                "title": f"Verified candidate {len(dates)}",
+                "publishedAt": published.isoformat(),
+            }
+        }])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        service = InformationService(settings, repository, client)
+        result = await service.fetch_updates(FetchRequest(feeds=["hf_papers"], days=2))
+    job = result["jobs"][0]
+    assert dates == sorted(set(dates)) and len(dates) == 3
+    assert job["status"] == "partial"
+    assert job["error_code"] == "UPSTREAM_UNAVAILABLE"
+    assert job["completed_until"] is None
+    assert job["stats"]["fetched"] == 2
+    assert len(repository.search_items(include_ignored=True, limit=20)) == 2
+
+
+async def test_category_submission_scan_has_separate_job_and_no_topic_filter(
+    settings, repository
+) -> None:
+    queries = []
+
+    async def discover(query, _window, _token):
+        queries.append(query)
+        return PageResult(records=[paper(3)])
+
+    sync = engine(settings, repository, {"arxiv": ScriptedAdapter(discover)})
+    result = await sync.run(FetchRequest(
+        feeds=["arxiv"], arxiv_submission_categories=["cs.RO", "cs.CV"], topics=["rare"]
+    ))
+    assert result["status"] == "success"
+    assert queries == [{"categories": ["cs.CV", "cs.RO"], "date_field": "submittedDate"}]

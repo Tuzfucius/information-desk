@@ -47,14 +47,21 @@ async def test_scans_each_date_in_multi_day_window() -> None:
         return httpx.Response(200, json=[_paper(f"2601.{len(dates):05d}", f"{day}T12:00:00Z")])
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        page = await HuggingFacePapersAdapter(client).discover(
-            {},
-            (datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 4, tzinfo=UTC)),
-        )
+        adapter = HuggingFacePapersAdapter(client)
+        window = (datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 4, tzinfo=UTC))
+        first = await adapter.discover({}, window)
+        second = await adapter.discover({}, window, first.next_page_token)
+        third = await adapter.discover({}, window, second.next_page_token)
 
     assert dates == ["2026-01-01", "2026-01-02", "2026-01-03"]
-    assert len(page.records) == 3
-    assert page.page_complete is True
+    assert first.next_page_token == "1:0"
+    assert second.next_page_token == "2:0"
+    assert first.resume_safe is True
+    assert not first.page_complete and not second.page_complete
+    assert [p.records[0].source_uid for p in (first, second, third)] == [
+        "2601.00001", "2601.00002", "2601.00003"
+    ]
+    assert third.page_complete is True
 
 
 @pytest.mark.asyncio
@@ -238,9 +245,11 @@ async def test_window_day_expansion_respects_utc_boundaries(start, end, expected
         return httpx.Response(200, json=[])
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        page = await HuggingFacePapersAdapter(client).discover(
-            {}, (datetime.fromisoformat(start), datetime.fromisoformat(end))
-        )
+        adapter = HuggingFacePapersAdapter(client)
+        window = (datetime.fromisoformat(start), datetime.fromisoformat(end))
+        page = await adapter.discover({}, window)
+        while page.next_page_token:
+            page = await adapter.discover({}, window, page.next_page_token)
 
     assert dates == expected
     assert page.page_complete is True

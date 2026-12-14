@@ -151,6 +151,7 @@ class FetchRequest(StrictModel):
     feeds: list[Feed] | None = None
     topics: list[str] | None = None
     limit: int = Field(default=30, ge=1, le=100)
+    arxiv_submission_categories: list[str] | None = Field(default=None, min_length=1, max_length=3)
 
     @model_validator(mode="after")
     def validate_topics(self) -> FetchRequest:
@@ -161,6 +162,14 @@ class FetchRequest(StrictModel):
                 raise ValueError("topics must contain 1 to 10 values")
             if any(not topic.strip() or len(topic) > 100 for topic in self.topics):
                 raise ValueError("each topic must contain 1 to 100 non-space characters")
+        if self.arxiv_submission_categories is not None:
+            cats = self.arxiv_submission_categories
+            if len(set(cats)) != len(cats) or any(
+                not re.fullmatch(r"[a-z][a-z-]{0,19}(?:\.[A-Z]{2})?", cat) for cat in cats
+            ):
+                raise ValueError("arxiv_submission_categories must be unique category codes")
+            if self.feeds != ["arxiv"]:
+                raise ValueError("arxiv_submission_categories requires feeds=['arxiv']")
         return self
 
 

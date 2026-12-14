@@ -83,6 +83,7 @@ def _parser() -> argparse.ArgumentParser:
     sync.add_argument("--days", type=int)
     sync.add_argument("--feed", action="append", dest="feeds")
     sync.add_argument("--topic", action="append", dest="topics")
+    sync.add_argument("--arxiv-submission-category", action="append", dest="arxiv_categories")
     subparsers.add_parser("status", help="Show local synchronization coverage.")
 
     aihot = subparsers.add_parser("aihot", help="Query the optional AIHOT remote MCP service.")
@@ -292,7 +293,9 @@ def main() -> None:
                 raise SystemExit(2)
             return
         if args.command == "sync":
-            if args.days is None and args.feeds is None and args.topics is None:
+            if all(value is None for value in (
+                args.days, args.feeds, args.topics, args.arxiv_categories
+            )):
                 operation = service.sync_scheduled()
             else:
                 operation = service.fetch_updates(
@@ -300,6 +303,7 @@ def main() -> None:
                         days=args.days or 2,
                         feeds=args.feeds,
                         topics=args.topics,
+                        arxiv_submission_categories=args.arxiv_categories,
                     )
                 )
             _print(_run_and_close(operation, client))
