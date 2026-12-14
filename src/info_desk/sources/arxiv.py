@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
 from xml.etree import ElementTree
@@ -87,9 +87,17 @@ class ArxivAdapter:
             clauses.append("(" + category_query + ")")
         if not clauses:
             clauses.append("all:*")
-        date_clause = (
-            f"lastUpdatedDate:[{window_start:%Y%m%d} TO {window_end:%Y%m%d}]"
-        )
+        submissions = query.get("date_field") == "submittedDate"
+        date_field = "submittedDate" if submissions else "lastUpdatedDate"
+        if submissions:
+            window_start, window_end = _as_utc(window_start), _as_utc(window_end)
+            # arXiv's documented submittedDate query uses inclusive UTC minutes.
+            # Filter the returned records to the exact requested half-open window.
+            date_clause = (
+                f"{date_field}:[{window_start:%Y%m%d%H%M} TO {window_end:%Y%m%d%H%M}]"
+            )
+        else:
+            date_clause = f"{date_field}:[{window_start:%Y%m%d} TO {window_end:%Y%m%d}]"
         search_query = " AND ".join([*clauses, date_clause])
         response = await bounded_get(
             self.client,
@@ -98,7 +106,7 @@ class ArxivAdapter:
                 "search_query": search_query,
                 "start": start,
                 "max_results": self.page_size,
-                "sortBy": "lastUpdatedDate",
+                "sortBy": date_field,
                 "sortOrder": "ascending",
             },
         )
@@ -112,18 +120,32 @@ class ArxivAdapter:
         if total_node is None:
             total_node = root.find(f"{ARXIV}totalResults")
         total_results = int(total_node.text or 0) if total_node is not None else None
-        records = [self.normalize(_parse_entry(entry)) for entry in root.findall(f"{ATOM}entry")]
-        next_start = start + len(records)
-        page_complete = not records or (
+        scanned = [self.normalize(_parse_entry(entry)) for entry in root.findall(f"{ATOM}entry")]
+        next_start = start + len(scanned)
+        warnings: list[str] = []
+        if total_results is None:
+            warnings.append("ARXIV_TOTAL_MISSING")
+        elif not scanned and start < total_results:
+            warnings.append("ARXIV_PAGE_INCOMPLETE")
+        page_complete = not scanned or (
             total_results is not None and next_start >= total_results
         )
-        next_token = None if page_complete else str(next_start)
+        records = scanned
+        if submissions:
+            if any(record.published_at is None for record in scanned):
+                warnings.append("ARXIV_SUBMISSION_TIME_MISSING")
+            records = [
+                record
+                for record in scanned
+                if record.published_at is not None
+                and window_start <= datetime.fromisoformat(record.published_at) < window_end
+            ]
         return PageResult(
             records=records,
-            next_page_token=next_token,
+            next_page_token=None if page_complete else str(next_start),
             page_complete=page_complete,
-            source_response_incomplete=total_results is None,
-            warnings=[] if total_results is not None else ["ARXIV_TOTAL_MISSING"],
+            source_response_incomplete=bool(warnings),
+            warnings=warnings,
         )
 
     async def inspect(self, target: str) -> SourceInspection:
@@ -205,3 +227,7 @@ def _as_list(value: Any) -> list[str]:
 
 def _escape_query(value: str) -> str:
     return re.sub(r'["\\{}]', " ", value).strip()
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)

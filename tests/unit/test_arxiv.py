@@ -93,3 +93,50 @@ def test_arxiv_normalize_rejects_invalid_id_and_normalizes_vintage() -> None:
     with pytest.raises(AdapterError) as raised:
         adapter.normalize({"id": "not-an-arxiv-id"})
     assert raised.value.code == "INVALID_TARGET"
+
+
+async def test_category_submissions_use_utc_minutes_and_advance_by_raw_rows() -> None:
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        xml = ATOM.replace(
+            "<opensearch:totalResults>1", "<opensearch:totalResults>2"
+        )
+        if request.url.params["start"] == "1":
+            xml = xml.replace("<published>2026-01-01T00:00:00Z", "<published>2026-01-01T00:10:00Z")
+        return httpx.Response(200, text=xml)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = ArxivAdapter(client, page_size=1)
+        window = (
+            datetime.fromisoformat("2026-01-01T08:00:20+08:00"),
+            datetime.fromisoformat("2026-01-01T08:30:10+08:00"),
+        )
+        query = {"categories": ["cs.RO"], "date_field": "submittedDate"}
+        first = await adapter.discover(query, window)
+        second = await adapter.discover(query, window, first.next_page_token)
+
+    assert requests[0].url.params["search_query"] == (
+        "(cat:cs.RO) AND submittedDate:[202601010000 TO 202601010030]"
+    )
+    assert requests[0].url.params["sortBy"] == "submittedDate"
+    assert first.records == []
+    assert first.next_page_token == "1"
+    assert first.page_complete is False
+    assert [row.source_uid for row in second.records] == ["2401.00001"]
+    assert second.page_complete is True
+
+
+async def test_arxiv_empty_page_with_nonzero_total_is_not_complete_coverage() -> None:
+    xml = ATOM[:ATOM.index("  <entry>")] + "</feed>"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, text=xml))
+    ) as client:
+        page = await ArxivAdapter(client).discover(
+            {"categories": ["cs.RO"]},
+            (datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)),
+        )
+    assert page.records == []
+    assert page.source_response_incomplete is True
+    assert page.warnings == ["ARXIV_PAGE_INCOMPLETE"]

@@ -224,12 +224,23 @@ def create_server(
             feeds: list[Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")]] | None = None,
             topics: list[Annotated[str, Field(min_length=1, max_length=100)]] | None = None,
             limit: Annotated[int, Field(ge=1, le=100)] = 30,
+            arxiv_submission_categories: Annotated[
+                list[str], Field(min_length=1, max_length=3)
+            ] | None = None,
         ) -> FetchResponse:
-            """Run a bounded sync now. This contacts sources and writes new records locally."""
+            """Sync bounded source records locally.
+
+            With feeds=["arxiv"], arxiv_submission_categories (e.g. ["cs.RO"])
+            scans first submissions by category/date without a topic keyword filter.
+            It does not measure arXiv announcement dates or discover revisions of older papers.
+            """
             return await response_for(
                 FetchResponse,
                 lambda: service.fetch_updates(
-                    FetchRequest(days=days, feeds=feeds, topics=topics, limit=limit)
+                    FetchRequest(
+                        days=days, feeds=feeds, topics=topics, limit=limit,
+                        arxiv_submission_categories=arxiv_submission_categories,
+                    )
                 ),
             )
 

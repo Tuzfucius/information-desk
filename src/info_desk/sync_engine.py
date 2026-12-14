@@ -142,6 +142,11 @@ class SyncEngine:
                 for feed in feeds
                 for query in self._queries_for_feed(feed, topics)
             ]
+            if request.arxiv_submission_categories is not None:
+                pending_jobs = [("arxiv", {
+                    "categories": sorted(request.arxiv_submission_categories),
+                    "date_field": "submittedDate",
+                })]
             jobs = []
             total_stats = {
                 "fetched": 0,
@@ -476,6 +481,8 @@ class SyncEngine:
         known_incomplete = {
             "GITHUB_INCOMPLETE_RESULTS",
             "GITHUB_SEARCH_LIMIT",
+            "ARXIV_PAGE_INCOMPLETE",
+            "ARXIV_SUBMISSION_TIME_MISSING",
             "PARTIAL_SYNC",
             "PAGE_LIMIT",
             "CURSOR_CHECKPOINT_MISSING",

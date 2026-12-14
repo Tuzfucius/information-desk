@@ -89,42 +89,47 @@ class HuggingFacePapersAdapter:
         page_day, page_number = _decode_token(page_token)
         if page_day >= len(dates):
             raise AdapterError("INVALID_CURSOR", "Hugging Face paper page token is outside the requested window.")
-        records_for_window: list[CandidateSource] = []
-        current_day = page_day
-        current_page = page_number
-        while current_day < len(dates):
-            response = await bounded_get(
-                self.client,
-                self.endpoint,
-                params={
-                    "date": dates[current_day].isoformat(),
-                    "p": current_page,
-                    "limit": self.page_size,
-                    "sort": "publishedAt",
-                },
+        # Commit each provider page before asking for another date. An HTTP
+        # failure on a later date must not discard earlier successful records.
+        day = dates[page_day]
+        response = await bounded_get(
+            self.client,
+            self.endpoint,
+            params={
+                "date": day.isoformat(),
+                "p": page_number,
+                "limit": self.page_size,
+                "sort": "publishedAt",
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise AdapterError(
+                "UPSTREAM_UNAVAILABLE", "Hugging Face Daily Papers returned an invalid response."
             )
-            response.raise_for_status()
-            payload = response.json()
-            if not isinstance(payload, list):
-                raise AdapterError("UPSTREAM_UNAVAILABLE", "Hugging Face Daily Papers returned an invalid response.")
-            batch = [self.normalize(item) for item in payload if isinstance(item, dict)]
-            records_for_window.extend(
-                record
-                for record in batch
-                if record.published_at is None
-                or _in_window(record.published_at, window[0], window[1])
-            )
-            if len(payload) >= self.page_size:
-                next_page = current_page + 1
-                return PageResult(
-                    records=records_for_window,
-                    next_page_token=f"{current_day}:{next_page}",
-                    page_complete=False,
-                    resume_safe=dates[current_day] < datetime.now(UTC).date(),
-                )
-            current_day += 1
-            current_page = 0
-        return PageResult(records=records_for_window, page_complete=True)
+        batch = [self.normalize(item) for item in payload if isinstance(item, dict)]
+        records = [
+            record
+            for record in batch
+            if record.published_at is None
+            or _in_window(record.published_at, window[0], window[1])
+        ]
+        if len(payload) >= self.page_size:
+            next_token = f"{page_day}:{page_number + 1}"
+            resume_safe = day < datetime.now(UTC).date()
+        elif page_day + 1 < len(dates):
+            next_token = f"{page_day + 1}:0"
+            resume_safe = day < datetime.now(UTC).date()
+        else:
+            next_token = None
+            resume_safe = False
+        return PageResult(
+            records=records,
+            next_page_token=next_token,
+            page_complete=next_token is None,
+            resume_safe=resume_safe,
+        )
 
     async def inspect(self, target: str) -> SourceInspection:
         paper_id = _paper_id(target)
