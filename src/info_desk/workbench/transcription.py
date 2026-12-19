@@ -117,11 +117,8 @@ class SubtitlePassThroughBackend:
             f"{seg.speaker}: {seg.text}" if seg.speaker else seg.text for seg in segments
         )
         outline = build_artifact_outline(segments, title=title)
-        detected_lang = language or (
-            str(metadata["transcript_language"]).strip()
-            if metadata.get("transcript_language")
-            else None
-        )
+        meta_lang = metadata.get("subtitle_language") or metadata.get("transcript_language")
+        detected_lang = language or (str(meta_lang).strip() if meta_lang else None)
         return EnrichmentResult(
             artifact_type="transcript",
             format="json_segments",

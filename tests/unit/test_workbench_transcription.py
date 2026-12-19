@@ -45,6 +45,30 @@ def test_subtitle_passthrough_backend() -> None:
     assert result.outline is not None
     assert result.outline.speakers == ["主播"]
 
+    adapter_style = backend.extract(
+        {
+            "subtitle_language": "zh-CN",
+            "transcript_segments": [
+                {"start": 0.0, "duration": 2.0, "text": "字幕语言字段测试"},
+            ],
+        },
+    )
+    assert adapter_style is not None
+    assert adapter_style.language == "zh-CN"
+
+    override = backend.extract(
+        {
+            "subtitle_language": "zh-CN",
+            "transcript_language": "en",
+            "transcript_segments": [
+                {"start": 0.0, "duration": 2.0, "text": "explicit override"},
+            ],
+        },
+        language="ja",
+    )
+    assert override is not None
+    assert override.language == "ja"
+
 
 def test_local_asr_backend_injected_and_temp_cleanup() -> None:
     created_dirs: list[Path] = []

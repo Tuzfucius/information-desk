@@ -337,7 +337,7 @@ def _extract_entities(data: Mapping[str, Any]) -> tuple[set[str], set[str]]:
     if isinstance(raw_links, Sequence) and not isinstance(raw_links, (str, bytes)):
         for link in raw_links:
             if isinstance(link, Mapping):
-                target_url = str(link.get("target_url", "")).strip()
+                target_url = str(link.get("target_url") or link.get("url") or "").strip()
                 target_ext = str(link.get("target_external_id", "")).strip()
                 target_type = str(link.get("target_source_type", "")).lower()
                 if target_url:
@@ -370,7 +370,7 @@ def _extract_entities(data: Mapping[str, Any]) -> tuple[set[str], set[str]]:
         if isinstance(src_links, Sequence) and not isinstance(src_links, (str, bytes)):
             for link in src_links:
                 if isinstance(link, Mapping):
-                    target_url = str(link.get("target_url", "")).strip()
+                    target_url = str(link.get("target_url") or link.get("url") or "").strip()
                     if target_url:
                         urls.add(target_url)
                         text_blobs.append(target_url)

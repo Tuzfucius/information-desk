@@ -182,6 +182,51 @@ def test_cluster_stories_cross_source_ids_and_bilingual_titles() -> None:
     assert any("Early signal" in note for note in solo_dossier.delta_notes)
 
 
+def test_cluster_stories_extracted_links_with_url_key() -> None:
+    items = [
+        {
+            "item_id": 1,
+            "title": "Cool Robotics Paper",
+            "sources": [
+                {
+                    "source_type": "arxiv",
+                    "external_id": "2502.12345",
+                    "url": "https://arxiv.org/abs/2502.12345",
+                }
+            ],
+            "extracted_links": [
+                {
+                    "url": "https://github.com/cool-lab/cool-robot",
+                    "relation_type": "related",
+                    "evidence_level": "weak",
+                }
+            ],
+        },
+        {
+            "item_id": 2,
+            "title": "Podcast Episode About This Release",
+            "sources": [
+                {
+                    "source_type": "podcast_episode",
+                    "external_id": "ep-42",
+                    "url": "https://example.org/ep-42",
+                    "extracted_links": [
+                        {
+                            "url": "https://github.com/cool-lab/cool-robot.git",
+                            "relation_type": "references",
+                            "evidence_level": "weak",
+                        }
+                    ],
+                }
+            ],
+        },
+    ]
+    clusters = cluster_stories(items, similarity_threshold=0.9)
+    assert len(clusters) == 1
+    assert clusters[0].source_count == 2
+    assert "github:cool-lab/cool-robot" in clusters[0].shared_entities
+
+
 def test_cluster_stories_chinese_title_similarity() -> None:
     items = [
         {
