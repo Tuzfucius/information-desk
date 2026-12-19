@@ -33,7 +33,7 @@ YOUTUBE_HOSTS = frozenset({"www.youtube.com", "youtube.com", "youtu.be"})
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{10,40}$")
 LINK_RE = re.compile(
-    r"https?://(?:www\.)?(?:arxiv\.org|github\.com|huggingface\.co)/[^\s<>\]\)\"']+",
+    r"https?://(?:www\.)?(?:arxiv\.org|github\.com|huggingface\.co)/[^\s<>\]\)\"'{}]+",
     re.IGNORECASE,
 )
 PLAYER_RESPONSE_MARKER_RE = re.compile(
@@ -510,7 +510,7 @@ def _extract_links(text: str, *, origin: str) -> list[dict[str, Any]]:
     seen: set[str] = set()
     links: list[dict[str, Any]] = []
     for match in LINK_RE.findall(text):
-        url = match.rstrip(".,;:!?)'\"")
+        url = match.rstrip(".,;:!?)'\"}")
         if url in seen:
             continue
         seen.add(url)

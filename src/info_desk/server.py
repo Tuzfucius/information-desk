@@ -395,6 +395,22 @@ def create_server(
                     ),
                 )
 
+            @server.tool(annotations=LOCAL_WRITE_EXTERNAL_ANNOTATIONS)
+            async def workbench_sync_subscriptions(
+                days: Annotated[int, Field(ge=1, le=30)] = 2,
+                kinds: list[Literal["rss", "podcast", "youtube", "bilibili"]] | None = None,
+                limit_per_feed: Annotated[int, Field(ge=1, le=100)] = 20,
+            ) -> ToolResponse:
+                """Sync enabled RSS, podcast, YouTube, and Bilibili entries from subscriptions.toml."""
+                return await response_for(
+                    ToolResponse,
+                    lambda: _require_workbench().sync_subscriptions(
+                        days=days,
+                        kinds=kinds,
+                        limit_per_feed=limit_per_feed,
+                    ),
+                )
+
     return server
 
 

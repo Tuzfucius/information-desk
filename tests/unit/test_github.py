@@ -254,3 +254,36 @@ def test_normalize_requires_stable_id_and_uses_owner_login_when_needed() -> None
     with pytest.raises(AdapterError) as raised:
         adapter.normalize({"full_name": "owner/repo"})
     assert raised.value.code == "UPSTREAM_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_github_readme_extracts_clean_bibtex_url_without_closing_brace() -> None:
+    readme = b"@article{demo2026,\n  url={https://arxiv.org/abs/2610.28480},\n}\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/org/bib":
+            return httpx.Response(
+                200,
+                json={**repository(456, "2026-01-01T00:00:00Z"), "default_branch": "main"},
+                request=request,
+            )
+        if request.url.path == "/repos/org/bib/contents":
+            return httpx.Response(
+                200,
+                json=[{"name": "README.md", "path": "README.md"}],
+                request=request,
+            )
+        if request.url.path == "/repos/org/bib/contents/README.md":
+            return httpx.Response(
+                200,
+                json={"encoding": "base64", "content": base64.b64encode(readme).decode()},
+                request=request,
+            )
+        raise AssertionError(request.url)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        inspection = await GitHubAdapter(client).inspect("https://github.com/org/bib")
+
+    assert [link["url"] for link in inspection.extracted_links] == [
+        "https://arxiv.org/abs/2610.28480"
+    ]

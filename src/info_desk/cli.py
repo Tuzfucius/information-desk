@@ -182,6 +182,16 @@ def _parser() -> argparse.ArgumentParser:
     wb_enrich.add_argument("--source-id", type=int)
     wb_enrich.add_argument("--limit", type=int, default=10)
     wb_enrich.add_argument("--budget-sec", type=float, default=60.0)
+    wb_sync = wb_actions.add_parser(
+        "sync", help="Sync enabled subscriptions from subscriptions.toml."
+    )
+    wb_sync.add_argument("--days", type=int, default=2)
+    wb_sync.add_argument(
+        "--kind",
+        action="append",
+        choices=["rss", "podcast", "youtube", "bilibili"],
+    )
+    wb_sync.add_argument("--limit-per-feed", type=int, default=20)
     return parser
 
 
@@ -481,6 +491,19 @@ def main() -> None:
                         limit=args.limit,
                     )
                 )
+                return
+            if args.workbench_action == "sync":
+                _print(
+                    _run_and_close(
+                        wb.sync_subscriptions(
+                            days=args.days,
+                            kinds=args.kind,
+                            limit_per_feed=args.limit_per_feed,
+                        ),
+                        client,
+                    )
+                )
+                client = None
                 return
             if args.source_id is not None:
                 _print(wb.enrich_source(args.source_id))

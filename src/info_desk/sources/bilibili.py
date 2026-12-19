@@ -29,7 +29,7 @@ SUBTITLE_HOSTS = frozenset({"aisubtitle.hdslb.com"})
 BVID_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
 DIGITS_RE = re.compile(r"^\d+$")
 LINK_RE = re.compile(
-    r"https?://(?:www\.)?(?:arxiv\.org|github\.com|huggingface\.co)/[^\s<>\]\)\"']+",
+    r"https?://(?:www\.)?(?:arxiv\.org|github\.com|huggingface\.co)/[^\s<>\]\)\"'{}]+",
     re.IGNORECASE,
 )
 
@@ -514,7 +514,7 @@ def _extract_links(text: str, *, origin: str) -> list[dict[str, Any]]:
     seen: set[str] = set()
     links: list[dict[str, Any]] = []
     for match in LINK_RE.findall(text):
-        url = match.rstrip(".,;:!?)'\"")
+        url = match.rstrip(".,;:!?)'\"}")
         if url in seen:
             continue
         seen.add(url)

@@ -170,14 +170,13 @@ def _role_for_tier(tier: int) -> ClusterRole:
     return "field_signal"
 
 
-def _term_matches(term: str, text_lower: str, raw_text: str) -> bool:
-    needle = term.strip()
-    if not needle:
+def _term_matches(term: str, text_lower: str) -> bool:
+    low = term.strip().lower()
+    if not low:
         return False
-    low = needle.lower()
-    if low in text_lower:
-        return True
-    return needle in raw_text
+    if low.isascii():
+        return bool(re.search(rf"(?<![a-z0-9_]){re.escape(low)}(?![a-z0-9_])", text_lower))
+    return low in text_lower
 
 
 def _feedback_delta(signal: str) -> float:
@@ -211,10 +210,10 @@ def score_item(
     focus_match = 0.0
     matched_topics: list[str] = []
     for topic in active_profile.focus_topics:
-        if _term_matches(topic, title_lower, title):
+        if _term_matches(topic, title_lower):
             focus_match += 2.0
             matched_topics.append(topic)
-        elif _term_matches(topic, text_lower, raw_text):
+        elif _term_matches(topic, text_lower):
             focus_match += 1.0
             matched_topics.append(topic)
     focus_match = min(focus_match, 6.0)
@@ -252,7 +251,7 @@ def score_item(
     resonance_bonus = 0.0
     matched_boosters: list[str] = []
     for booster in active_profile.signal_boosters:
-        if _term_matches(booster, text_lower, raw_text):
+        if _term_matches(booster, text_lower):
             resonance_bonus += 1.0
             matched_boosters.append(booster)
     if matched_boosters:
@@ -266,7 +265,7 @@ def score_item(
     noise_penalty = 0.0
     matched_noise: list[str] = []
     for noise in active_profile.noise_filters:
-        if _term_matches(noise, text_lower, raw_text):
+        if _term_matches(noise, text_lower):
             noise_penalty -= 2.5
             matched_noise.append(noise)
     noise_penalty = max(noise_penalty, -7.5)

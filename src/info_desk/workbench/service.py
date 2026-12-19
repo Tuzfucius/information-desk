@@ -11,9 +11,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from info_desk.config import Settings
 from info_desk.exceptions import InfoDeskError, NotFoundError
 from info_desk.platform_utils import ensure_app_private_directory
+from info_desk.resolver import IdentityResolver
+from info_desk.sources.base import AdapterError
 from info_desk.storage.repository import Repository
 from info_desk.workbench.artifacts import (
     ArtifactRepository,
@@ -32,6 +36,7 @@ from info_desk.workbench.curation import (
 )
 from info_desk.workbench.profile import (
     UserProfile,
+    load_subscriptions,
     load_user_profile,
     render_default_profile_md,
     render_default_subscriptions_toml,
@@ -51,8 +56,10 @@ WORKBENCH_TOOL_NAMES = (
     "workbench_query_artifact_chunks",
     "workbench_save_briefing",
     "workbench_record_feedback",
+    "workbench_sync_subscriptions",
 )
 
+VALID_SYNC_KINDS = ("rss", "podcast", "youtube", "bilibili")
 VALID_FEEDBACK_SIGNALS = frozenset({"boost", "mute", "learn", "test", "watch", "skip"})
 VALID_BRIEFING_PERIODS = frozenset({"daily", "weekly", "topic"})
 _OUTLINE_PRIORITY = ("transcript", "ocr", "full_text", "outline", "summary")
@@ -190,6 +197,323 @@ class WorkbenchService:
             }
             saved.extend(self.persist_source_artifacts(source, now=now))
         return saved
+
+    async def sync_subscriptions(
+        self,
+        *,
+        days: int = 2,
+        kinds: list[str] | None = None,
+        limit_per_feed: int = 20,
+    ) -> dict[str, Any]:
+        """Discover and ingest recent entries from enabled subscriptions.toml feeds."""
+        if days < 1 or days > 30:
+            raise InfoDeskError("INVALID_ARGUMENT", "days must be between 1 and 30.")
+        if limit_per_feed < 1 or limit_per_feed > 100:
+            raise InfoDeskError("INVALID_ARGUMENT", "limit_per_feed must be between 1 and 100.")
+
+        if kinds is None:
+            selected_kinds = list(VALID_SYNC_KINDS)
+        else:
+            selected_kinds = []
+            seen_kinds: set[str] = set()
+            for raw_kind in kinds:
+                normalized = raw_kind.strip().lower()
+                if normalized not in VALID_SYNC_KINDS:
+                    raise InfoDeskError(
+                        "INVALID_ARGUMENT",
+                        f"Unsupported subscription kind: {raw_kind!r}. "
+                        f"Expected one of: {', '.join(VALID_SYNC_KINDS)}.",
+                    )
+                if normalized not in seen_kinds:
+                    selected_kinds.append(normalized)
+                    seen_kinds.add(normalized)
+            if not selected_kinds:
+                raise InfoDeskError(
+                    "INVALID_ARGUMENT",
+                    f"kinds must contain at least one of: {', '.join(VALID_SYNC_KINDS)}.",
+                )
+
+        now_dt = datetime.now(UTC)
+        window_start_dt = now_dt - timedelta(days=days)
+        now_iso = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        window_start_iso = window_start_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        window = (window_start_dt, now_dt)
+
+        subs = load_subscriptions(self.settings.home)
+        entries = [
+            entry
+            for kind in selected_kinds
+            for entry in subs.by_kind(kind, enabled_only=True)  # type: ignore[arg-type]
+        ]
+
+        stats = {
+            "feeds_attempted": 0,
+            "feeds_succeeded": 0,
+            "feeds_failed": 0,
+            "fetched": 0,
+            "new_items": 0,
+            "new_sources": 0,
+            "new_events": 0,
+            "artifacts_persisted": 0,
+        }
+        if not entries:
+            return {
+                "status": "skipped",
+                "window_start": window_start_iso,
+                "window_end": now_iso,
+                "feeds": [],
+                "stats": stats,
+                "warnings": [
+                    {
+                        "code": "NO_SUBSCRIPTIONS",
+                        "message": "No enabled subscriptions matched the selected kinds.",
+                    }
+                ],
+            }
+
+        if self.adapters is None:
+            raise InfoDeskError("INTEGRATION_DISABLED", "Source adapters are not configured.")
+
+        priorities: dict[str, int] = {}
+        for feed_name in self.adapters:
+            caps = (
+                self.adapters.capabilities(feed_name)
+                if hasattr(self.adapters, "capabilities")
+                else getattr(self.adapters[feed_name], "capabilities", None)
+            )
+            if caps is not None and caps.title_priorities:
+                priorities.update(caps.title_priorities)
+        resolver = IdentityResolver(self.repository, priorities)
+
+        feeds: list[dict[str, Any]] = []
+        warnings: list[dict[str, Any]] = []
+
+        for entry in entries:
+            adapter_feed: str
+            query: dict[str, Any]
+            if entry.kind in {"rss", "podcast"}:
+                if not entry.url:
+                    warnings.append(
+                        {
+                            "code": "MISSING_SUBSCRIPTION_TARGET",
+                            "kind": entry.kind,
+                            "name": entry.name,
+                            "message": f"Subscription '{entry.name}' is missing url.",
+                        }
+                    )
+                    feeds.append(
+                        {
+                            "kind": entry.kind,
+                            "name": entry.name,
+                            "status": "skipped",
+                            "reason": "missing_url",
+                        }
+                    )
+                    continue
+                adapter_feed = "rss"
+                query = {"feed_url": entry.url, "source_name": entry.name}
+            elif entry.kind == "youtube":
+                if not entry.channel_id:
+                    warnings.append(
+                        {
+                            "code": "MISSING_SUBSCRIPTION_TARGET",
+                            "kind": entry.kind,
+                            "name": entry.name,
+                            "message": f"Subscription '{entry.name}' is missing channel_id.",
+                        }
+                    )
+                    feeds.append(
+                        {
+                            "kind": entry.kind,
+                            "name": entry.name,
+                            "status": "skipped",
+                            "reason": "missing_channel_id",
+                        }
+                    )
+                    continue
+                adapter_feed = "youtube"
+                query = {"channel_id": entry.channel_id, "source_name": entry.name}
+            else:
+                if entry.media_id:
+                    query = {"media_id": entry.media_id}
+                elif entry.mid:
+                    query = {"mid": entry.mid}
+                else:
+                    warnings.append(
+                        {
+                            "code": "MISSING_SUBSCRIPTION_TARGET",
+                            "kind": entry.kind,
+                            "name": entry.name,
+                            "message": (
+                                f"Subscription '{entry.name}' is missing both media_id and mid."
+                            ),
+                        }
+                    )
+                    feeds.append(
+                        {
+                            "kind": entry.kind,
+                            "name": entry.name,
+                            "status": "skipped",
+                            "reason": "missing_bilibili_target",
+                        }
+                    )
+                    continue
+                adapter_feed = "bilibili"
+
+            if adapter_feed not in self.adapters:
+                warnings.append(
+                    {
+                        "code": "ADAPTER_UNAVAILABLE",
+                        "kind": entry.kind,
+                        "name": entry.name,
+                        "message": f"Adapter '{adapter_feed}' is not configured.",
+                    }
+                )
+                feeds.append(
+                    {
+                        "kind": entry.kind,
+                        "name": entry.name,
+                        "adapter": adapter_feed,
+                        "status": "skipped",
+                        "reason": "adapter_unavailable",
+                    }
+                )
+                continue
+
+            stats["feeds_attempted"] += 1
+            adapter = self.adapters[adapter_feed]
+            capabilities = (
+                self.adapters.capabilities(adapter_feed)
+                if hasattr(self.adapters, "capabilities")
+                else getattr(adapter, "capabilities", None)
+            )
+            try:
+                page = await adapter.discover(query, window)
+                for page_warning in page.warnings:
+                    warnings.append(
+                        {
+                            "code": page_warning,
+                            "kind": entry.kind,
+                            "name": entry.name,
+                            "message": page_warning,
+                        }
+                    )
+                records = list(page.records)
+                if entry.kind == "bilibili" and entry.min_fav_ratio is not None:
+                    records = [
+                        record
+                        for record in records
+                        if not (
+                            isinstance(record.metadata.get("fav_ratio"), (int, float))
+                            and not isinstance(record.metadata.get("fav_ratio"), bool)
+                            and float(record.metadata["fav_ratio"]) < entry.min_fav_ratio
+                        )
+                    ]
+                records = records[:limit_per_feed]
+
+                feed_new_items = 0
+                feed_new_sources = 0
+                feed_new_events = 0
+                feed_artifacts = 0
+                for record in records:
+                    record.feed = adapter_feed
+                    if capabilities is not None:
+                        record.watch_interval_hours = capabilities.watch_interval_hours
+                    with self.repository.transaction() as conn:
+                        ingested = resolver.ingest_candidate(
+                            record,
+                            conn=conn,
+                            now=now_iso,
+                            run_id=None,
+                            triage_status="inbox",
+                        )
+                    if ingested.item_created:
+                        feed_new_items += 1
+                    if ingested.source_created:
+                        feed_new_sources += 1
+                    feed_new_events += ingested.event_count
+                    if ingested.item_id is not None:
+                        try:
+                            saved = self.persist_item_source_artifacts(
+                                ingested.item_id, now=now_iso
+                            )
+                            feed_artifacts += len(saved)
+                        except Exception as exc:  # noqa: BLE001
+                            warnings.append(
+                                {
+                                    "code": "ARTIFACT_PERSIST_FAILED",
+                                    "kind": entry.kind,
+                                    "name": entry.name,
+                                    "item_id": ingested.item_id,
+                                    "message": f"{type(exc).__name__}: {exc}",
+                                }
+                            )
+
+                stats["feeds_succeeded"] += 1
+                stats["fetched"] += len(records)
+                stats["new_items"] += feed_new_items
+                stats["new_sources"] += feed_new_sources
+                stats["new_events"] += feed_new_events
+                stats["artifacts_persisted"] += feed_artifacts
+                feeds.append(
+                    {
+                        "kind": entry.kind,
+                        "name": entry.name,
+                        "adapter": adapter_feed,
+                        "status": "success",
+                        "fetched": len(records),
+                        "new_items": feed_new_items,
+                        "new_sources": feed_new_sources,
+                        "new_events": feed_new_events,
+                        "artifacts_persisted": feed_artifacts,
+                        "warnings": list(page.warnings),
+                    }
+                )
+            except (AdapterError, InfoDeskError, httpx.HTTPError, TimeoutError) as exc:
+                code = getattr(exc, "code", type(exc).__name__)
+                message = getattr(exc, "message", str(exc))
+                stats["feeds_failed"] += 1
+                warnings.append(
+                    {
+                        "code": code,
+                        "kind": entry.kind,
+                        "name": entry.name,
+                        "message": message,
+                    }
+                )
+                feeds.append(
+                    {
+                        "kind": entry.kind,
+                        "name": entry.name,
+                        "adapter": adapter_feed,
+                        "status": "failed",
+                        "error_code": code,
+                        "message": message,
+                        "fetched": 0,
+                        "new_items": 0,
+                        "new_sources": 0,
+                        "new_events": 0,
+                        "artifacts_persisted": 0,
+                    }
+                )
+
+        if stats["feeds_attempted"] == 0:
+            overall_status = "skipped"
+        elif stats["feeds_failed"] == 0:
+            overall_status = "success"
+        elif stats["feeds_succeeded"] == 0:
+            overall_status = "failed"
+        else:
+            overall_status = "partial"
+
+        return {
+            "status": overall_status,
+            "window_start": window_start_iso,
+            "window_end": now_iso,
+            "feeds": feeds,
+            "stats": stats,
+            "warnings": warnings,
+        }
 
     def get_radar_candidates(
         self,

@@ -47,7 +47,7 @@ BUILD_FILES = {
 }
 README_LIMIT = 4000
 MAX_RESPONSE_BYTES = 4_000_000
-LINK_RE = re.compile(r"https?://(?:arxiv\.org|huggingface\.co|github\.com)/[^\s<>\])\"']+", re.IGNORECASE)
+LINK_RE = re.compile(r"https?://(?:arxiv\.org|huggingface\.co|github\.com)/[^\s<>\])\"'{}]+", re.IGNORECASE)
 
 
 class GitHubAdapter:
@@ -277,7 +277,7 @@ class GitHubAdapter:
             limitations.append("README excerpt truncated to 4000 characters.")
         for url in list(dict.fromkeys(LINK_RE.findall(content)))[:30]:
             links.append({
-                "url": url.rstrip(".,;"),
+                "url": url.rstrip(".,;}"),
                 "relation_type": "references",
                 "evidence_level": "weak",
                 "evidence_origin": "github_readme",

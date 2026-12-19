@@ -55,7 +55,7 @@ TRACKING_PARAMS = frozenset(
     }
 )
 LINK_RE = re.compile(
-    r"https?://(?:www\.)?(?:arxiv\.org|github\.com|huggingface\.co)/[^\s<>\]\)\"']+",
+    r"https?://(?:www\.)?(?:arxiv\.org|github\.com|huggingface\.co)/[^\s<>\]\)\"'{}]+",
     re.IGNORECASE,
 )
 
@@ -698,7 +698,7 @@ def _extract_links(*chunks: str, origin: str) -> list[dict[str, Any]]:
         if not chunk:
             continue
         for match in LINK_RE.findall(chunk):
-            url = match.rstrip(".,;:!?)'\"")
+            url = match.rstrip(".,;:!?)'\"}")
             if url in seen:
                 continue
             seen.add(url)

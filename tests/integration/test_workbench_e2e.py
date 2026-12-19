@@ -776,3 +776,319 @@ async def test_openai_compatible_asr_reports_errors_and_wires_audio_transcriptio
     chunks = wb_with_key.query_artifact_chunks(podcast_src_id, query="listener")
     assert len(chunks["chunks"]) == 1
     assert chunks["chunks"][0]["start"] == 12.0
+
+
+@pytest.mark.asyncio
+async def test_workbench_sync_subscriptions_all_channels_cli_and_mcp(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from email.utils import format_datetime
+
+    home = tmp_path / "sync-wb-home"
+    home.mkdir(mode=0o700)
+    settings = Settings(home=home)
+    now_dt = datetime.now(UTC)
+    now_rfc = format_datetime(now_dt)
+    now_iso = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+    now_ts = int(now_dt.timestamp())
+
+    # Empty subscriptions -> skipped with NO_SUBSCRIPTIONS warning.
+    service, repository, client = create_application(settings=settings, initialize=True)
+    try:
+        wb: WorkbenchService = service.workbench  # type: ignore[attr-defined]
+        empty_res = await wb.sync_subscriptions(days=2)
+        assert empty_res["status"] == "skipped"
+        assert empty_res["stats"]["feeds_attempted"] == 0
+        assert empty_res["warnings"][0]["code"] == "NO_SUBSCRIPTIONS"
+
+        with pytest.raises(InfoDeskError) as bad_days:
+            await wb.sync_subscriptions(days=0)
+        assert bad_days.value.code == "INVALID_ARGUMENT"
+        with pytest.raises(InfoDeskError) as bad_limit:
+            await wb.sync_subscriptions(limit_per_feed=0)
+        assert bad_limit.value.code == "INVALID_ARGUMENT"
+        with pytest.raises(InfoDeskError) as bad_kind:
+            await wb.sync_subscriptions(kinds=["xhs_sidecar"])
+        assert bad_kind.value.code == "INVALID_ARGUMENT"
+        with pytest.raises(InfoDeskError) as empty_kinds:
+            await wb.sync_subscriptions(kinds=[])
+        assert empty_kinds.value.code == "INVALID_ARGUMENT"
+    finally:
+        await client.aclose()
+
+    # Configure RSS, Podcast, YouTube, Bilibili (fav_ratio filter), failing feed, and missing targets.
+    (home / "subscriptions.toml").write_text(
+        """
+[[rss]]
+name = "Lab Blog"
+tier = 1
+url = "https://lab.example.org/feed.xml"
+enabled = true
+
+[[rss]]
+name = "Broken Blog"
+tier = 2
+url = "https://broken.example.org/feed.xml"
+enabled = true
+
+[[rss]]
+name = "Missing URL RSS"
+tier = 2
+enabled = true
+
+[[podcast]]
+name = "Deep Dive Pod"
+tier = 2
+url = "https://pod.example.org/rss.xml"
+enabled = true
+
+[[youtube]]
+name = "YT Robotics"
+tier = 2
+channel_id = "UC1234567890abcdef"
+enabled = true
+
+[[youtube]]
+name = "Missing Channel YT"
+tier = 2
+enabled = true
+
+[[bilibili]]
+name = "Bili Favs"
+tier = 2
+media_id = "123456"
+min_fav_ratio = 0.05
+enabled = true
+
+[[bilibili]]
+name = "Bili Space"
+tier = 2
+mid = "654321"
+enabled = true
+
+[[bilibili]]
+name = "Missing Target Bili"
+tier = 2
+enabled = true
+
+[[rss]]
+name = "Disabled Blog"
+tier = 2
+url = "https://disabled.example.org/feed.xml"
+enabled = false
+""",
+        encoding="utf-8",
+    )
+
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Lab Blog</title>
+<item>
+  <guid>rss-post-1</guid>
+  <title>RSS VLA Release</title>
+  <link>https://lab.example.org/posts/vla-release</link>
+  <description>Full article text about https://arxiv.org/abs/2610.28480</description>
+  <pubDate>{now_rfc}</pubDate>
+</item>
+</channel></rss>"""
+
+    pod_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Deep Dive Pod</title>
+<item>
+  <guid>pod-ep-1</guid>
+  <title>Podcast Ep 1: Robotics</title>
+  <link>https://pod.example.org/ep/1</link>
+  <description>Discussion on VLA manipulation models.</description>
+  <enclosure url="https://pod.example.org/audio/ep1.mp3" type="audio/mpeg" length="12345"/>
+  <pubDate>{now_rfc}</pubDate>
+</item>
+</channel></rss>"""
+
+    yt_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+      xmlns:media="http://search.yahoo.com/mrss/">
+  <title>YT Robotics</title>
+  <entry>
+    <id>yt:video:dQw4w9WgXcQ</id>
+    <yt:videoId>dQw4w9WgXcQ</yt:videoId>
+    <yt:channelId>UC1234567890abcdef</yt:channelId>
+    <title>YT VLA Demo</title>
+    <author><name>YT Robotics</name></author>
+    <published>{now_iso}</published>
+    <updated>{now_iso}</updated>
+    <media:group>
+      <media:description>Paper https://arxiv.org/abs/2610.28480</media:description>
+    </media:group>
+  </entry>
+</feed>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "lab.example.org":
+            return httpx.Response(200, text=rss_xml, request=request)
+        if request.url.host == "broken.example.org":
+            return httpx.Response(500, text="boom", request=request)
+        if request.url.host == "pod.example.org":
+            return httpx.Response(200, text=pod_xml, request=request)
+        if request.url.host == "www.youtube.com" and request.url.path == "/feeds/videos.xml":
+            return httpx.Response(200, text=yt_xml, request=request)
+        if request.url.host == "api.bilibili.com" and request.url.path == "/x/v3/fav/resource/list":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "has_more": False,
+                        "medias": [
+                            {
+                                "bvid": "BV1aa411c7mD",
+                                "title": "High fav ratio Bili",
+                                "intro": "Great robotics demo",
+                                "pubtime": now_ts,
+                                "cnt_info": {"play": 1000, "collect": 100},
+                            },
+                            {
+                                "bvid": "BV1bb411c7mD",
+                                "title": "Low fav ratio Bili",
+                                "intro": "Filtered out video",
+                                "pubtime": now_ts,
+                                "cnt_info": {"play": 1000, "collect": 10},
+                            },
+                        ],
+                    },
+                },
+                request=request,
+            )
+        if request.url.host == "api.bilibili.com" and request.url.path == "/x/space/wbi/arc/search":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "page": {"count": 1},
+                        "list": {
+                            "vlist": [
+                                {
+                                    "bvid": "BV1cc411c7mD",
+                                    "title": "UP Space Video",
+                                    "description": "From space feed",
+                                    "created": now_ts,
+                                    "play": 500,
+                                }
+                            ]
+                        },
+                    },
+                },
+                request=request,
+            )
+        return httpx.Response(404, request=request)
+
+    service, repository, client = create_application(settings=settings, initialize=True)
+    await client.client.aclose()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+    try:
+        wb = service.workbench  # type: ignore[attr-defined]
+        result = await wb.sync_subscriptions(days=2, limit_per_feed=10)
+        assert result["status"] == "partial"
+        assert result["stats"]["feeds_attempted"] == 6
+        assert result["stats"]["feeds_succeeded"] == 5
+        assert result["stats"]["feeds_failed"] == 1
+        assert result["stats"]["fetched"] == 5
+        assert result["stats"]["new_items"] == 5
+        assert result["stats"]["new_sources"] == 5
+        # RSS and Podcast entries carry full_text -> L1 artifacts auto-persisted!
+        assert result["stats"]["artifacts_persisted"] >= 2
+
+        assert repository.get_source("bilibili_video", "BV1aa411c7mD") is not None
+        assert repository.get_source("bilibili_video", "BV1bb411c7mD") is None
+        assert repository.get_source("bilibili_video", "BV1cc411c7mD") is not None
+        assert repository.get_source("youtube_video", "dQw4w9WgXcQ") is not None
+        with repository.database.read() as conn:
+            rss_source_id = int(
+                conn.execute(
+                    "SELECT id FROM sources WHERE source_type = 'rss_entry' LIMIT 1"
+                ).fetchone()[0]
+            )
+        assert wb.get_artifact_outline(rss_source_id)["artifact_type"] == "full_text"
+
+        warning_codes = {w["code"] for w in result["warnings"]}
+        assert "UPSTREAM_UNAVAILABLE" in warning_codes
+        assert "MISSING_SUBSCRIPTION_TARGET" in warning_codes
+
+        # MCP tool registration + annotations + execution.
+        server = create_server(service, profile="standard", workbench_enabled=True)
+        listed = {t.name: t for t in await server.list_tools()}
+        assert "workbench_sync_subscriptions" in listed
+        ann = listed["workbench_sync_subscriptions"].annotations
+        assert (
+            ann.read_only_hint,
+            ann.destructive_hint,
+            ann.idempotent_hint,
+            ann.open_world_hint,
+        ) == (False, False, True, True)
+        mcp_sync = await server.call_tool(
+            "workbench_sync_subscriptions",
+            {"days": 2, "kinds": ["rss"], "limit_per_feed": 5},
+        )
+        assert mcp_sync.structured_content["ok"] is True
+        assert mcp_sync.structured_content["data"]["status"] == "partial"
+        # Re-sync is idempotent (no duplicate items created).
+        assert mcp_sync.structured_content["data"]["stats"]["new_items"] == 0
+    finally:
+        await client.aclose()
+
+
+def test_workbench_cli_sync_round_trip(tmp_path: Path, monkeypatch, capsys) -> None:
+    from email.utils import format_datetime
+
+    home = tmp_path / "cli-sync-wb"
+    home.mkdir(mode=0o700)
+    (home / "subscriptions.toml").write_text(
+        """
+[[podcast]]
+name = "Deep Dive Pod"
+tier = 2
+url = "https://pod.example.org/rss.xml"
+enabled = true
+""",
+        encoding="utf-8",
+    )
+    now_rfc = format_datetime(datetime.now(UTC))
+    pod_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Deep Dive Pod</title>
+<item>
+  <guid>pod-ep-cli</guid>
+  <title>CLI Podcast Ep 1</title>
+  <link>https://pod.example.org/ep/cli</link>
+  <description>CLI sync verification episode.</description>
+  <enclosure url="https://pod.example.org/audio/cli.mp3" type="audio/mpeg" length="12345"/>
+  <pubDate>{now_rfc}</pubDate>
+</item>
+</channel></rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "pod.example.org":
+            return httpx.Response(200, text=pod_xml, request=request)
+        return httpx.Response(404, request=request)
+
+    real_create_app = cli.create_application
+
+    def patched_create_app(**kwargs):
+        s, r, c = real_create_app(**kwargs)
+        c.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        )
+        return s, r, c
+
+    monkeypatch.setattr(cli, "create_application", patched_create_app)
+    monkeypatch.setenv("INFO_DESK_HOME", str(home))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["info-desk", "workbench", "sync", "--days", "2", "--kind", "podcast", "--limit-per-feed", "5"],
+    )
+    cli.main()
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["status"] == "success"
+    assert cli_out["stats"]["feeds_attempted"] == 1
+    assert cli_out["stats"]["fetched"] == 1
+    assert cli_out["stats"]["new_items"] == 1

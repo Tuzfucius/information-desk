@@ -27,7 +27,7 @@ ATOM = "{http://www.w3.org/2005/Atom}"
 OPENSEARCH = "{http://a9.com/-/spec/opensearch/1.1/}"
 ARXIV = "{http://arxiv.org/schemas/atom}"
 ARXIV_ID = re.compile(r"(?P<id>(?:\d{4}\.\d{4,5}|[a-z-]+/\d{7}))(?:v\d+)?", re.IGNORECASE)
-LINKS = re.compile(r"https?://(?:www\.)?(?:github\.com|huggingface\.co)/[^\s<>\])]+", re.IGNORECASE)
+LINKS = re.compile(r"https?://(?:www\.)?(?:github\.com|huggingface\.co)/[^\s<>\]){}]+", re.IGNORECASE)
 
 
 class ArxivAdapter:
@@ -48,7 +48,7 @@ class ArxivAdapter:
         title = clean_text(raw.get("title"))
         summary = clean_text(raw.get("summary"), 800)
         extracted = [
-            {"url": url.rstrip(".,;"), "relation_type": "related", "evidence_level": "weak"}
+            {"url": url.rstrip(".,;}"), "relation_type": "related", "evidence_level": "weak"}
             for url in LINKS.findall(summary)
         ]
         return CandidateSource(

@@ -8,6 +8,7 @@ import pytest
 from info_desk.domain import ItemView, SourceRef
 from info_desk.workbench.curation import (
     BriefingRecord,
+    _term_matches,
     build_story_dossier,
     cluster_stories,
     export_briefing_markdown,
@@ -271,3 +272,24 @@ def test_export_briefing_markdown_frontmatter_and_safety(tmp_path: Path) -> None
         export_briefing_markdown(briefing, tmp_path / "vault", filename="../escape.md")
     with pytest.raises(ValueError):
         export_briefing_markdown(briefing, tmp_path / "vault", filename="sub/dir.md")
+
+
+def test_term_matches_ascii_word_boundaries_and_cjk() -> None:
+    for false_pos in ("limit", "submit", "commit", "permit"):
+        assert _term_matches("MIT", false_pos) is False
+    assert _term_matches("MIT", "mit license") is True
+    assert _term_matches("MIT", "released under (mit)") is True
+
+    assert _term_matches("eval", "retrieval pipeline") is False
+    assert _term_matches("eval", "evaluate accuracy") is False
+    assert _term_matches("eval", "swe-bench eval results") is True
+
+    assert _term_matches("TAMP", "timestamp mismatch") is False
+    assert _term_matches("TAMP", "tamper detection") is False
+    assert _term_matches("TAMP", "tamp planner benchmark") is True
+
+    assert _term_matches("Sim-to-Real", "zero-shot sim-to-real transfer") is True
+    assert _term_matches("Sim-to-Real", "mysim-to-realx") is False
+    assert _term_matches("Apache-2.0", "license: apache-2.0.") is True
+    assert _term_matches("具身智能", "具身智能机器人操作策略") is True
+    assert _term_matches("   ", "anything") is False
