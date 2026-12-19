@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from info_desk.exceptions import InfoDeskError, UpstreamError
-from info_desk.sources.base import AdapterError
+from info_desk.sources.base import AdapterError, CandidateSource
 from info_desk.sources.registry import AdapterRegistry
 
 
@@ -17,6 +17,10 @@ class SourceInspector:
         self.upstream_error = upstream_error
 
     async def inspect(self, target: str) -> dict[str, Any]:
+        result, _candidate = await self.inspect_with_candidate(target)
+        return result
+
+    async def inspect_with_candidate(self, target: str) -> tuple[dict[str, Any], CandidateSource]:
         adapter = self._adapter_for_target(target)
         try:
             inspection = await adapter.inspect(target)
@@ -72,7 +76,7 @@ class SourceInspector:
             else None
         )
         result["limitations"] = result.pop("limitations", [])
-        return result
+        return result, inspection.source
 
     def _adapter_for_target(self, target: str) -> Any:
         for feed in self.adapters:

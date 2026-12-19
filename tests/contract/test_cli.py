@@ -186,3 +186,18 @@ def test_stdio_closes_http_client_once_on_server_loop(monkeypatch, tmp_path, ser
 
     assert [event for event, _ in calls] == ["serve", "close"]
     assert calls[0][1] is calls[1][1]
+
+
+def test_cli_search_accepts_custom_source_type_and_rejects_invalid_pattern(tmp_path) -> None:
+    home = tmp_path / "custom-source-type"
+    assert _run(home, "init").returncode == 0
+
+    custom = _run(home, "search", "--source-type", "youtube_video")
+    assert custom.returncode == 0, custom.stderr
+    assert json.loads(custom.stdout) == {"items": [], "next_cursor": None}
+
+    invalid = _run(home, "search", "--source-type", "INVALID!")
+    assert invalid.returncode == 2
+    payload = json.loads(invalid.stdout)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "INVALID_ARGUMENT"

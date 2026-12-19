@@ -120,7 +120,7 @@ def _parser() -> argparse.ArgumentParser:
     search.add_argument("--category")
     search.add_argument("--watched", action="store_true", default=None)
     search.add_argument("--code-status", choices=["unknown", "not_detected", "detected"])
-    search.add_argument("--source-type", choices=["arxiv", "hf_paper", "hf_model", "github_repo"])
+    search.add_argument("--source-type")
     search.add_argument("--limit", type=int, default=20)
 
     events = subparsers.add_parser("events", help="Read the durable event stream.")

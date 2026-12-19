@@ -249,8 +249,17 @@ class InformationService:
             }
 
         source_target = request.source["target"]
-        inspection = await self.inspect_source(InspectRequest(target=source_target))
-        candidate = self._candidate_from_inspection(inspection)
+        raw_candidate: CandidateSource | None = None
+        if (
+            type(self).inspect_source is InformationService.inspect_source
+            and "inspect_source" not in self.__dict__
+        ):
+            inspection, raw_candidate = await self.source_inspector.inspect_with_candidate(
+                source_target
+            )
+        else:
+            inspection = await self.inspect_source(InspectRequest(target=source_target))
+        candidate = self._candidate_from_inspection(inspection, raw_candidate=raw_candidate)
         existing = self.repository.get_source(candidate.source_type, candidate.source_uid)
         if existing:
             item = self.repository.get_item(existing["item_id"])
@@ -320,27 +329,44 @@ class InformationService:
         )
         return await self.sync_engine.run(request, scheduled=True)
 
-    def _candidate_from_inspection(self, data: dict[str, Any]) -> CandidateSource:
+    def _candidate_from_inspection(
+        self,
+        data: dict[str, Any],
+        *,
+        raw_candidate: CandidateSource | None = None,
+    ) -> CandidateSource:
         source = data["source"]
         feed = self.adapters.feed_for_source_type(source["source_type"])
         capabilities = self.adapters.capabilities(feed) if feed else None
-        metadata = dict(source.get("metadata", {}))
+        metadata = dict(
+            raw_candidate.metadata if raw_candidate is not None else source.get("metadata", {})
+        )
         if source["source_type"] == "github_repo":
             metadata["code_status"] = data.get("code_status", "unknown")
             metadata["code_signals"] = data.get("signals", [])
+        title = data["title"] if "title" in data else source.get("title", "")
+        description = data["summary"] if "summary" in data else source.get("description", "")
+        extracted_links = data.get(
+            "extracted_links",
+            raw_candidate.extracted_links if raw_candidate is not None else [],
+        )
         return CandidateSource(
             source_type=source["source_type"],
-            feed=feed,
-            watch_interval_hours=(capabilities.watch_interval_hours if capabilities else None),
+            feed=feed or (raw_candidate.feed if raw_candidate is not None else None),
+            watch_interval_hours=(
+                capabilities.watch_interval_hours
+                if capabilities
+                else (raw_candidate.watch_interval_hours if raw_candidate is not None else None)
+            ),
             source_uid=source["source_uid"],
             external_id=source["external_id"],
             url=source["url"],
-            title=source["title"],
-            description=source.get("description", ""),
+            title=title,
+            description=description,
             published_at=source.get("published_at"),
             source_updated_at=source.get("source_updated_at"),
             metadata=metadata,
-            extracted_links=data.get("extracted_links", []),
+            extracted_links=extracted_links,
         )
 
     @staticmethod

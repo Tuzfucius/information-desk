@@ -101,3 +101,57 @@ async def test_explicit_arxiv_category_mcp_input_preserves_scope() -> None:
     ):
         result = await server.call_tool("fetch_updates", invalid)
         assert result.structured_content["error"]["code"] == "INVALID_ARGUMENT"
+
+
+@pytest.mark.asyncio
+async def test_builtin_tools_declare_accurate_mcp_annotations() -> None:
+    server = create_server(FakeService(), profile="standard")
+    tools = {tool.name: tool for tool in await server.list_tools()}
+    expected = {
+        "search_items": (True, False, True, False),
+        "list_events": (True, False, True, False),
+        "get_sync_status": (True, False, True, False),
+        "inspect_source": (True, False, True, True),
+        "save_item": (False, False, True, True),
+        "fetch_updates": (False, False, True, True),
+    }
+    assert set(tools) == set(expected)
+    for name, (read_only, destructive, idempotent, open_world) in expected.items():
+        ann = tools[name].annotations
+        assert ann is not None, f"missing annotations on {name}"
+        assert (
+            ann.read_only_hint,
+            ann.destructive_hint,
+            ann.idempotent_hint,
+            ann.open_world_hint,
+        ) == (read_only, destructive, idempotent, open_world), name
+
+
+@pytest.mark.asyncio
+async def test_server_passes_configured_aihot_endpoint_to_client(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import info_desk.server as server_module
+
+    captured = {}
+
+    class SpyAIHOTClient:
+        def __init__(self, *, endpoint, timeout_sec):
+            captured["endpoint"] = endpoint
+            captured["timeout_sec"] = timeout_sec
+
+        async def call_tool(self, name, arguments):
+            from info_desk.integrations.aihot import AIHOTResponse
+
+            return AIHOTResponse(ok=True, tool=name, data={"content": [], "isError": False})
+
+    monkeypatch.setattr(server_module, "AIHOTClient", SpyAIHOTClient)
+    service = FakeService()
+    service.settings = SimpleNamespace(
+        aihot_endpoint="https://aihot.news/api/mcp",
+        aihot_timeout_sec=12,
+    )
+    server = create_server(service, profile="standard", aihot_enabled=True)
+    result = await server.call_tool("aihot_get_hot_topics", {"limit": 1})
+    assert result.structured_content["ok"] is True
+    assert captured == {"endpoint": "https://aihot.news/api/mcp", "timeout_sec": 12}

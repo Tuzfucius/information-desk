@@ -63,48 +63,76 @@ def _execute_script(connection: sqlite3.Connection, sql: str) -> None:
 
 
 def _ensure_fts(connection: sqlite3.Connection) -> None:
+    _ensure_fts_table(
+        connection,
+        table_name="items_fts",
+        savepoint_name="fts_setup",
+        create_sql=(
+            "CREATE VIRTUAL TABLE items_fts USING fts5(title, summary, notes, "
+            "content='items', content_rowid='id')"
+        ),
+        error_tokens=("fts5", "no such module"),
+    )
+    _ensure_fts_table(
+        connection,
+        table_name="items_fts_trigram",
+        savepoint_name="fts_trigram_setup",
+        create_sql=(
+            "CREATE VIRTUAL TABLE items_fts_trigram USING fts5(title, summary, notes, "
+            "content='items', content_rowid='id', tokenize='trigram')"
+        ),
+        error_tokens=("fts5", "no such module", "trigram", "no such tokenizer"),
+    )
+
+
+def _ensure_fts_table(
+    connection: sqlite3.Connection,
+    *,
+    table_name: str,
+    savepoint_name: str,
+    create_sql: str,
+    error_tokens: tuple[str, ...],
+) -> None:
     exists = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items_fts'"
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
     ).fetchone()
     if exists:
         return
-    connection.execute("SAVEPOINT fts_setup")
+    connection.execute(f"SAVEPOINT {savepoint_name}")
     try:
         statements = (
-            (
-                "CREATE VIRTUAL TABLE items_fts USING fts5(title, summary, notes, "
-                "content='items', content_rowid='id')"
-            ),
-            """
-            CREATE TRIGGER items_fts_insert AFTER INSERT ON items BEGIN
-                INSERT INTO items_fts(rowid, title, summary, notes)
+            create_sql,
+            f"""
+            CREATE TRIGGER {table_name}_insert AFTER INSERT ON items BEGIN
+                INSERT INTO {table_name}(rowid, title, summary, notes)
                 VALUES (new.id, new.title, new.summary, new.notes);
             END
             """,
-            """
-            CREATE TRIGGER items_fts_delete AFTER DELETE ON items BEGIN
-                INSERT INTO items_fts(items_fts, rowid, title, summary, notes)
+            f"""
+            CREATE TRIGGER {table_name}_delete AFTER DELETE ON items BEGIN
+                INSERT INTO {table_name}({table_name}, rowid, title, summary, notes)
                 VALUES ('delete', old.id, old.title, old.summary, old.notes);
             END
             """,
-            """
-            CREATE TRIGGER items_fts_update AFTER UPDATE OF title, summary, notes ON items BEGIN
-                INSERT INTO items_fts(items_fts, rowid, title, summary, notes)
+            f"""
+            CREATE TRIGGER {table_name}_update AFTER UPDATE OF title, summary, notes ON items BEGIN
+                INSERT INTO {table_name}({table_name}, rowid, title, summary, notes)
                 VALUES ('delete', old.id, old.title, old.summary, old.notes);
-                INSERT INTO items_fts(rowid, title, summary, notes)
+                INSERT INTO {table_name}(rowid, title, summary, notes)
                 VALUES (new.id, new.title, new.summary, new.notes);
             END
             """,
-            "INSERT INTO items_fts(items_fts) VALUES ('rebuild')",
+            f"INSERT INTO {table_name}({table_name}) VALUES ('rebuild')",
         )
         for statement in statements:
             connection.execute(statement)
-        connection.execute("RELEASE SAVEPOINT fts_setup")
+        connection.execute(f"RELEASE SAVEPOINT {savepoint_name}")
     except sqlite3.OperationalError as error:
-        connection.execute("ROLLBACK TO SAVEPOINT fts_setup")
-        connection.execute("RELEASE SAVEPOINT fts_setup")
+        connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name}")
+        connection.execute(f"RELEASE SAVEPOINT {savepoint_name}")
         message = str(error).lower()
-        if "fts5" not in message and "no such module" not in message:
+        if not any(token in message for token in error_tokens):
             raise
 
 

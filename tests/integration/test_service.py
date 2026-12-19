@@ -179,3 +179,86 @@ def test_inspection_route_converts_adapter_failures_to_structured_error(reposito
         import asyncio
 
         asyncio.run(client.aclose())
+
+
+@pytest.mark.asyncio
+async def test_service_save_item_from_real_source_inspector_preserves_fields_and_metadata(
+    repository, settings
+) -> None:
+    arxiv_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+      <entry>
+        <id>http://arxiv.org/abs/2601.12345v1</id>
+        <updated>2026-01-02T03:04:05Z</updated>
+        <published>2026-01-01T00:00:00Z</published>
+        <title>End-to-End Save Item Paper</title>
+        <summary>Preserves title, summary, and metadata without KeyError.</summary>
+        <author><name>Ada Lovelace</name></author>
+        <arxiv:primary_category term="cs.RO"/>
+        <link title="pdf" href="https://arxiv.org/pdf/2601.12345v1" type="application/pdf"/>
+      </entry>
+    </feed>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "export.arxiv.org":
+            return httpx.Response(200, text=arxiv_xml, request=request)
+        if request.url.host == "api.github.com" and request.url.path == "/repos/org/demo":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 4242,
+                    "full_name": "org/demo",
+                    "html_url": "https://github.com/org/demo",
+                    "description": "Demo robotics repo",
+                    "fork": False,
+                    "default_branch": "main",
+                    "stargazers_count": 123,
+                    "pushed_at": "2026-01-03T00:00:00Z",
+                    "created_at": "2025-12-01T00:00:00Z",
+                    "updated_at": "2026-01-03T00:00:00Z",
+                },
+                request=request,
+            )
+        if request.url.host == "api.github.com" and request.url.path == "/repos/org/demo/contents":
+            return httpx.Response(
+                200,
+                json=[{"name": "main.py", "type": "file"}],
+                request=request,
+            )
+        return httpx.Response(404, request=request)
+
+    client = SafeHttpClient(transport=httpx.MockTransport(handler))
+    service = InformationService(settings, repository, client)
+    try:
+        saved_arxiv = await service.save_item(SaveRequest(source={"target": "2601.12345"}))
+        assert saved_arxiv["action"] == "created"
+        arxiv_item = repository.get_item(saved_arxiv["item_id"])
+        assert arxiv_item["title"] == "End-to-End Save Item Paper"
+        assert arxiv_item["summary"] == "Preserves title, summary, and metadata without KeyError."
+        arxiv_source = repository.get_source("arxiv", "2601.12345")
+        assert arxiv_source["metadata"]["authors"] == ["Ada Lovelace"]
+        assert arxiv_source["metadata"]["categories"] == ["cs.RO"]
+
+        # Verify calling _candidate_from_inspection directly on public InspectData dict works.
+        public_inspection = await service.source_inspector.inspect("2601.12345")
+        assert "title" not in public_inspection["source"]
+        candidate = service._candidate_from_inspection(public_inspection)
+        assert candidate.title == "End-to-End Save Item Paper"
+        assert candidate.description == "Preserves title, summary, and metadata without KeyError."
+
+        saved_github = await service.save_item(
+            SaveRequest(source={"target": "https://github.com/org/demo"})
+        )
+        assert saved_github["action"] == "created"
+        gh_item = repository.get_item(saved_github["item_id"])
+        assert gh_item["title"] == "org/demo"
+        assert gh_item["summary"] == "Demo robotics repo"
+        assert gh_item["code_status"] == "detected"
+        gh_source = repository.get_source("github_repo", "4242")
+        assert gh_source["metadata"]["fork"] is False
+        assert gh_source["metadata"]["stargazers_count"] == 123
+        assert gh_source["metadata"]["code_status"] == "detected"
+        assert gh_source["metadata"]["code_signals"] == ["file:main.py"]
+    finally:
+        await client.aclose()

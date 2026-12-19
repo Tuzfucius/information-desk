@@ -12,6 +12,21 @@ from .migrations import SCHEMA_VERSION, SchemaMismatchError, migrate
 from .sqlite import Database
 
 _JSON = json.dumps
+_CJK_RE = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\U00020000-\U0002fa1f]")
+_LIKE_CLAUSE = (
+    "(i.title LIKE ? ESCAPE '\\' OR i.summary LIKE ? ESCAPE '\\' "
+    "OR i.notes LIKE ? ESCAPE '\\')"
+)
+
+
+def _like_pattern(text: str) -> str:
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _fts_phrase(term: str, *, prefix: bool = False) -> str:
+    quoted = f'"{term.replace(chr(34), chr(34) * 2)}"'
+    return f"{quoted}*" if prefix else quoted
 
 
 def _loads(value: str | None, fallback: Any) -> Any:
@@ -120,34 +135,10 @@ class Repository:
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         parameters: list[Any] = []
-        join_fts = False
 
         if item_id is not None:
             clauses.append("i.id = ?")
             parameters.append(item_id)
-        if keyword:
-            terms = re.findall(r"[^\W_]+", keyword, flags=re.UNICODE)
-            if terms:
-                with self._read_connection(conn) as connection:
-                    join_fts = self._has_fts(connection)
-                if join_fts:
-                    expression = " AND ".join(f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms)
-                    escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                    pattern = f"%{escaped}%"
-                    clauses.append(
-                        "(i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?) "
-                        "OR i.title LIKE ? ESCAPE '\\' OR i.summary LIKE ? ESCAPE '\\' "
-                        "OR i.notes LIKE ? ESCAPE '\\')"
-                    )
-                    parameters.extend((expression, pattern, pattern, pattern))
-                else:
-                    escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                    pattern = f"%{escaped}%"
-                    clauses.append(
-                        "(i.title LIKE ? ESCAPE '\\' OR i.summary LIKE ? ESCAPE '\\' "
-                        "OR i.notes LIKE ? ESCAPE '\\')"
-                    )
-                    parameters.extend((pattern, pattern, pattern))
         if category is not None:
             clauses.append("i.category = ?")
             parameters.append(category)
@@ -184,8 +175,17 @@ class Repository:
             clauses.append("(i.updated_at < ? OR (i.updated_at = ? AND i.id < ?))")
             parameters.extend((before[0], before[0], before[1]))
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._read_connection(conn) as connection:
+            if keyword:
+                has_fts = self._has_fts(connection)
+                has_trigram = has_fts and self._has_fts_trigram(connection)
+                keyword_clause, keyword_params = self._build_keyword_clause(
+                    keyword, has_fts=has_fts, has_trigram=has_trigram
+                )
+                if keyword_clause:
+                    clauses.insert(0, keyword_clause)
+                    parameters = [*keyword_params, *parameters]
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = connection.execute(
                 f"""
                 SELECT i.id AS item_id, i.title, i.summary, i.category,
@@ -221,6 +221,69 @@ class Repository:
         return connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items_fts'"
         ).fetchone() is not None
+
+    @staticmethod
+    def _has_fts_trigram(connection: sqlite3.Connection) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items_fts_trigram'"
+        ).fetchone() is not None
+
+    @staticmethod
+    def _build_keyword_clause(
+        keyword: str,
+        *,
+        has_fts: bool,
+        has_trigram: bool,
+    ) -> tuple[str | None, list[str]]:
+        terms = re.findall(r"[^\W_]+", keyword, flags=re.UNICODE)
+        if not terms:
+            return None, []
+        if not has_fts:
+            pattern = _like_pattern(keyword)
+            return _LIKE_CLAUSE, [pattern, pattern, pattern]
+
+        has_cjk = any(_CJK_RE.search(term) for term in terms)
+        if not has_cjk:
+            # ASCII/word queries use items_fts directly without OR LIKE scans.
+            expression = " AND ".join(
+                _fts_phrase(term, prefix=len(term) == 1) for term in terms
+            )
+            return "i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)", [expression]
+
+        subclauses: list[str] = []
+        params: list[str] = []
+        trigram_terms: list[str] = []
+        fts_word_terms: list[str] = []
+        like_terms: list[str] = []
+
+        for term in terms:
+            if has_trigram and len(term) >= 3:
+                # Route >=3-char terms in CJK/mixed queries to trigram so glued
+                # ASCII+CJK substrings (e.g. "VLM机器人") match via index.
+                trigram_terms.append(term)
+            elif _CJK_RE.search(term):
+                like_terms.append(term)
+            else:
+                fts_word_terms.append(term)
+
+        if fts_word_terms:
+            expression = " AND ".join(
+                _fts_phrase(term, prefix=len(term) == 1) for term in fts_word_terms
+            )
+            subclauses.append("i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)")
+            params.append(expression)
+        if trigram_terms:
+            expression = " AND ".join(_fts_phrase(term) for term in trigram_terms)
+            subclauses.append(
+                "i.id IN (SELECT rowid FROM items_fts_trigram WHERE items_fts_trigram MATCH ?)"
+            )
+            params.append(expression)
+        for term in like_terms:
+            pattern = _like_pattern(term)
+            subclauses.append(_LIKE_CLAUSE)
+            params.extend((pattern, pattern, pattern))
+
+        return f"({' AND '.join(subclauses)})", params
 
     @staticmethod
     def _sources_for_item(

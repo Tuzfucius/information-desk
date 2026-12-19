@@ -15,6 +15,8 @@ from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 from typing import Annotated, Any, Literal
 
+# mcp>=2 streamable_http_client requires httpx2.AsyncClient; httpx2 is a required
+# transitive dependency of mcp in uv.lock.
 import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client

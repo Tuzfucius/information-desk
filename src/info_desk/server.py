@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal, TypeVar
 
 from mcp.server import MCPServer
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from pydantic import ValidationError as PydanticValidationError
 
@@ -26,10 +27,29 @@ from info_desk.contracts import (
     StatusResponse,
 )
 from info_desk.exceptions import InfoDeskError
-from info_desk.integrations.aihot import AIHOTClient, register_aihot_tools
+from info_desk.integrations.aihot import AIHOT_ENDPOINT, AIHOTClient, register_aihot_tools
 
 logger = logging.getLogger(__name__)
 ResponseModel = TypeVar("ResponseModel", bound=BaseModel)
+
+LOCAL_READ_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+EXTERNAL_READ_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+)
+LOCAL_WRITE_EXTERNAL_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+)
 
 
 def create_server(
@@ -109,7 +129,7 @@ def create_server(
                 }
             )
 
-    @server.tool()
+    @server.tool(annotations=LOCAL_READ_ANNOTATIONS)
     async def search_items(
         item_id: Annotated[int, Field(gt=0)] | None = None,
         keyword: Annotated[str, Field(min_length=1, max_length=200)] | None = None,
@@ -147,7 +167,7 @@ def create_server(
             ),
         )
 
-    @server.tool()
+    @server.tool(annotations=LOCAL_READ_ANNOTATIONS)
     async def list_events(
         after_id: Annotated[int, Field(ge=0)] = 0,
         limit: Annotated[int, Field(ge=1, le=100)] = 50,
@@ -171,7 +191,7 @@ def create_server(
             ),
         )
 
-    @server.tool()
+    @server.tool(annotations=LOCAL_READ_ANNOTATIONS)
     async def get_sync_status(
         feeds: list[Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")]] | None = None,
     ) -> StatusResponse:
@@ -182,7 +202,7 @@ def create_server(
 
     if profile == "standard":
 
-        @server.tool()
+        @server.tool(annotations=EXTERNAL_READ_ANNOTATIONS)
         async def inspect_source(
             target: Annotated[str, Field(min_length=1, max_length=2048)]
         ) -> InspectResponse:
@@ -192,7 +212,7 @@ def create_server(
                 lambda: service.inspect_source(InspectRequest(target=target)),
             )
 
-        @server.tool()
+        @server.tool(annotations=LOCAL_WRITE_EXTERNAL_ANNOTATIONS)
         async def save_item(
             item_id: Annotated[int, Field(gt=0)] | None = None,
             source: dict[str, str] | None = None,
@@ -218,7 +238,7 @@ def create_server(
                 ),
             )
 
-        @server.tool()
+        @server.tool(annotations=LOCAL_WRITE_EXTERNAL_ANNOTATIONS)
         async def fetch_updates(
             days: Annotated[int, Field(ge=1, le=14)] = 2,
             feeds: list[Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")]] | None = None,
@@ -245,11 +265,13 @@ def create_server(
             )
 
         if aihot_enabled:
-            timeout_sec = getattr(getattr(service, "settings", None), "aihot_timeout_sec", 25)
+            settings = getattr(service, "settings", None)
+            timeout_sec = getattr(settings, "aihot_timeout_sec", 25)
+            endpoint = getattr(settings, "aihot_endpoint", AIHOT_ENDPOINT)
             register_aihot_tools(
                 server,
                 aihot_client_factory
-                or (lambda: AIHOTClient(timeout_sec=timeout_sec)),
+                or (lambda: AIHOTClient(endpoint=endpoint, timeout_sec=timeout_sec)),
             )
 
     return server
