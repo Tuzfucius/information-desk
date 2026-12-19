@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
+import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -38,7 +40,7 @@ from info_desk.workbench.transcription import (
     EnrichmentError,
     EnrichmentResult,
     LocalAsrBackend,
-    MediaEnrichmentWorker,
+    OpenAICompatibleAsrBackend,
     SubtitlePassThroughBackend,
 )
 
@@ -595,34 +597,210 @@ class WorkbenchService:
         *,
         limit: int = 10,
         budget_sec: float = 60.0,
+        per_item_timeout_sec: float | None = None,
+        max_attempts: int = 5,
     ) -> dict[str, Any]:
-        """Process queued enrichment jobs within bounded limits and time budget."""
+        """Process queued enrichment jobs without holding SQLite write locks across handlers."""
         if limit < 1 or limit > 100:
             raise InfoDeskError("INVALID_ARGUMENT", "limit must be between 1 and 100.")
         if budget_sec <= 0 or budget_sec > 3600:
             raise InfoDeskError("INVALID_ARGUMENT", "budget_sec must be between 0 and 3600.")
 
-        def _handler(job: dict[str, Any]) -> EnrichmentResult | None:
-            with self.repository.database.read() as read_conn:
-                source = self._get_source_row(read_conn, int(job["source_id"]))
-            if source is None:
-                return None
-            return self._enrich_source_sync(source)
-
+        ts = _now_iso()
         with self.repository.transaction() as conn:
-            worker = MediaEnrichmentWorker(
-                ArtifactRepository(conn, auto_init=False),
-                _handler,
-                time_budget_sec=budget_sec,
-                per_item_timeout_sec=min(budget_sec, 30.0),
-                max_jobs=limit,
+            claimed = ArtifactRepository(conn, auto_init=False).claim_jobs(
+                limit=limit,
+                now=ts,
             )
-            return await worker.run_batch(now=_now_iso())
 
-    def _enrich_source_sync(self, source: Mapping[str, Any]) -> EnrichmentResult | None:
+        deadline = time.monotonic() + budget_sec
+        item_cap = min(budget_sec, 30.0) if per_item_timeout_sec is None else max(
+            0.01, float(per_item_timeout_sec)
+        )
+        done = 0
+        skipped = 0
+        failed = 0
+        budget_exhausted = False
+        results: list[dict[str, Any]] = []
+
+        for job in claimed:
+            job_id = int(job["id"])
+            source_id = int(job["source_id"])
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                budget_exhausted = True
+                with self.repository.transaction() as conn:
+                    ArtifactRepository(conn, auto_init=False).fail_job(
+                        job_id,
+                        error_code="BATCH_BUDGET_EXHAUSTED",
+                        error_message="Batch time budget exhausted before processing job.",
+                        max_attempts=max_attempts,
+                        base_backoff_sec=0.0,
+                        retryable=True,
+                        now=ts,
+                    )
+                failed += 1
+                results.append({"job_id": job_id, "status": "deferred"})
+                continue
+
+            with self.repository.database.read() as read_conn:
+                source = self._get_source_row(read_conn, source_id)
+            if source is None:
+                with self.repository.transaction() as conn:
+                    ArtifactRepository(conn, auto_init=False).complete_job(
+                        job_id, skipped=True, now=ts
+                    )
+                skipped += 1
+                results.append({"job_id": job_id, "status": "skipped"})
+                continue
+
+            item_timeout = min(item_cap, remaining)
+            try:
+                outcome = await asyncio.wait_for(
+                    self._enrich_source_async(source),
+                    timeout=item_timeout,
+                )
+            except TimeoutError:
+                with self.repository.transaction() as conn:
+                    ArtifactRepository(conn, auto_init=False).fail_job(
+                        job_id,
+                        error_code="ENRICHMENT_TIMEOUT",
+                        error_message=f"Job exceeded timeout of {item_timeout:.2f}s.",
+                        max_attempts=max_attempts,
+                        retryable=True,
+                        now=ts,
+                    )
+                failed += 1
+                results.append({"job_id": job_id, "status": "failed", "code": "TIMEOUT"})
+                continue
+            except EnrichmentError as exc:
+                with self.repository.transaction() as conn:
+                    ArtifactRepository(conn, auto_init=False).fail_job(
+                        job_id,
+                        error_code=exc.code,
+                        error_message=str(exc),
+                        max_attempts=max_attempts,
+                        retryable=exc.retryable,
+                        now=ts,
+                    )
+                failed += 1
+                results.append({"job_id": job_id, "status": "failed", "code": exc.code})
+                continue
+            except Exception as exc:  # noqa: BLE001
+                with self.repository.transaction() as conn:
+                    ArtifactRepository(conn, auto_init=False).fail_job(
+                        job_id,
+                        error_code="ENRICHMENT_ERROR",
+                        error_message=f"{type(exc).__name__}: {exc}",
+                        max_attempts=max_attempts,
+                        retryable=True,
+                        now=ts,
+                    )
+                failed += 1
+                results.append({"job_id": job_id, "status": "failed", "code": "ERROR"})
+                continue
+
+            if outcome is None:
+                with self.repository.transaction() as conn:
+                    ArtifactRepository(conn, auto_init=False).complete_job(
+                        job_id, skipped=True, now=ts
+                    )
+                skipped += 1
+                results.append({"job_id": job_id, "status": "skipped"})
+                continue
+
+            with self.repository.transaction() as conn:
+                self._store_enrichment_result_in_conn(conn, source_id, outcome, timestamp=ts)
+                ArtifactRepository(conn, auto_init=False).complete_job(
+                    job_id, skipped=False, now=ts
+                )
+            done += 1
+            results.append(
+                {
+                    "job_id": job_id,
+                    "status": "done",
+                    "artifact_type": outcome.artifact_type,
+                    "warnings": list(outcome.warnings),
+                }
+            )
+
+        return {
+            "claimed": len(claimed),
+            "done": done,
+            "skipped": skipped,
+            "failed": failed,
+            "budget_exhausted": budget_exhausted,
+            "results": results,
+        }
+
+    async def _enrich_source_async(self, source: Mapping[str, Any]) -> EnrichmentResult | None:
         metadata = source.get("metadata") if isinstance(source.get("metadata"), Mapping) else {}
         title = str(source.get("title") or "")
+        l1 = self._extract_l1_enrichment(metadata, title=title)
+        if l1 is not None:
+            return l1
 
+        backend_mode = self.settings.workbench_asr_backend
+        if backend_mode == "openai_compatible":
+            return await self._transcribe_openai_compatible(source, metadata, title=title)
+        if backend_mode in {"local_faster_whisper", "local_funasr"}:
+            return await asyncio.to_thread(self._enrich_source_sync, source)
+        return None
+
+    async def _transcribe_openai_compatible(
+        self,
+        source: Mapping[str, Any],
+        metadata: Mapping[str, Any],
+        *,
+        title: str,
+    ) -> EnrichmentResult:
+        api_key = (self.settings.workbench_asr_api_key or "").strip()
+        if not api_key:
+            raise EnrichmentError(
+                "ASR_CONFIG_MISSING",
+                "INFO_DESK_ASR_API_KEY is required when workbench_asr_backend is 'openai_compatible'.",
+                retryable=False,
+            )
+        audio_url = str(metadata.get("audio_url") or "").strip()
+        if not audio_url or self.http_client is None:
+            raise EnrichmentError(
+                "ASR_BACKEND_UNSUPPORTED",
+                "openai_compatible ASR requires an explicit audio_url and HTTP client; "
+                "use local_faster_whisper or local_funasr for video pages.",
+                retryable=False,
+            )
+        try:
+            response = await self.http_client.get(audio_url)
+        except InfoDeskError as exc:
+            raise EnrichmentError(
+                "ASR_AUDIO_FETCH_FAILED",
+                str(exc),
+                retryable=exc.retryable,
+            ) from exc
+        if response.status_code >= 400:
+            raise EnrichmentError(
+                "ASR_AUDIO_FETCH_FAILED",
+                f"Audio fetch returned HTTP {response.status_code}.",
+                retryable=response.status_code in {429, 500, 502, 503, 504},
+            )
+        content_type = response.headers.get("content-type", "audio/mpeg").split(";", 1)[0].strip()
+        backend = OpenAICompatibleAsrBackend(
+            api_key=api_key,
+            base_url=self.settings.workbench_asr_endpoint or "https://api.openai.com/v1",
+        )
+        return await backend.transcribe_bytes(
+            response.content,
+            content_type=content_type or "audio/mpeg",
+            title=title,
+            language=str(metadata.get("language") or "") or None,
+        )
+
+    def _extract_l1_enrichment(
+        self,
+        metadata: Mapping[str, Any],
+        *,
+        title: str,
+    ) -> EnrichmentResult | None:
         subtitle = self._subtitle_backend.extract(metadata, title=title)
         if subtitle is not None:
             return subtitle
@@ -641,6 +819,15 @@ class WorkbenchService:
                 language=str(metadata.get("language") or "") or None,
                 trust="untrusted_external",
             )
+        return None
+
+    def _enrich_source_sync(self, source: Mapping[str, Any]) -> EnrichmentResult | None:
+        metadata = source.get("metadata") if isinstance(source.get("metadata"), Mapping) else {}
+        title = str(source.get("title") or "")
+
+        l1 = self._extract_l1_enrichment(metadata, title=title)
+        if l1 is not None:
+            return l1
 
         backend_mode = self.settings.workbench_asr_backend
         if backend_mode in {"local_faster_whisper", "local_funasr"}:
@@ -650,37 +837,59 @@ class WorkbenchService:
                 return None
             asr = LocalAsrBackend(engine=engine)  # type: ignore[arg-type]
             return asr.transcribe_url(media_url, title=title)
+        if backend_mode == "openai_compatible":
+            if not (self.settings.workbench_asr_api_key or "").strip():
+                raise EnrichmentError(
+                    "ASR_CONFIG_MISSING",
+                    "INFO_DESK_ASR_API_KEY is required when workbench_asr_backend is 'openai_compatible'.",
+                    retryable=False,
+                )
+            raise EnrichmentError(
+                "ASR_BACKEND_UNSUPPORTED",
+                "openai_compatible ASR requires async batch enrichment ('run_enrichment_batch').",
+                retryable=False,
+            )
 
         return None
 
     def _store_enrichment_result(self, source_id: int, outcome: EnrichmentResult) -> None:
         ts = _now_iso()
         with self.repository.transaction() as conn:
-            ArtifactRepository(conn, auto_init=False).upsert_artifact(
-                source_id=source_id,
-                artifact_type=outcome.artifact_type,
-                format=outcome.format,
-                content_text=outcome.content_text,
-                language=outcome.language,
-                outline=outcome.outline,
-                generator=outcome.generator,
-                timestamp=ts,
-            )
-            if outcome.segments:
-                row = conn.execute(
-                    "SELECT metadata_json FROM sources WHERE id = ?",
-                    (source_id,),
-                ).fetchone()
-                if row is not None:
-                    meta = _loads_json(row["metadata_json"], {})
-                    meta["transcript_segments"] = [seg.model_dump() for seg in outcome.segments]
-                    meta["transcript_status"] = "fetched_asr"
-                    if outcome.language:
-                        meta["subtitle_language"] = outcome.language
-                    conn.execute(
-                        "UPDATE sources SET metadata_json = ? WHERE id = ?",
-                        (json.dumps(meta, ensure_ascii=False, sort_keys=True), source_id),
-                    )
+            self._store_enrichment_result_in_conn(conn, source_id, outcome, timestamp=ts)
+
+    @staticmethod
+    def _store_enrichment_result_in_conn(
+        conn: sqlite3.Connection,
+        source_id: int,
+        outcome: EnrichmentResult,
+        *,
+        timestamp: str,
+    ) -> None:
+        ArtifactRepository(conn, auto_init=False).upsert_artifact(
+            source_id=source_id,
+            artifact_type=outcome.artifact_type,
+            format=outcome.format,
+            content_text=outcome.content_text,
+            language=outcome.language,
+            outline=outcome.outline,
+            generator=outcome.generator,
+            timestamp=timestamp,
+        )
+        if outcome.segments:
+            row = conn.execute(
+                "SELECT metadata_json FROM sources WHERE id = ?",
+                (source_id,),
+            ).fetchone()
+            if row is not None:
+                meta = _loads_json(row["metadata_json"], {})
+                meta["transcript_segments"] = [seg.model_dump() for seg in outcome.segments]
+                meta["transcript_status"] = "fetched_asr"
+                if outcome.language:
+                    meta["subtitle_language"] = outcome.language
+                conn.execute(
+                    "UPDATE sources SET metadata_json = ? WHERE id = ?",
+                    (json.dumps(meta, ensure_ascii=False, sort_keys=True), source_id),
+                )
 
     def _load_candidate_items(
         self,

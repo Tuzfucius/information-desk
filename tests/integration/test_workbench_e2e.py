@@ -410,6 +410,8 @@ async def test_workbench_full_pipeline_ingest_artifacts_radar_dossier_briefing_f
         assert set(WORKBENCH_TOOL_NAMES).issubset(listed)
         assert listed["workbench_get_radar_candidates"].annotations.read_only_hint is True
         assert listed["workbench_save_briefing"].annotations.read_only_hint is False
+        assert listed["workbench_save_briefing"].annotations.idempotent_hint is False
+        assert listed["workbench_record_feedback"].annotations.idempotent_hint is False
         assert listed["workbench_record_feedback"].annotations.open_world_hint is False
 
         mcp_radar = await server.call_tool("workbench_get_radar_candidates", {"days": 7})
@@ -547,3 +549,230 @@ async def test_mcp_stdio_workbench_tools_work_end_to_end(tmp_path: Path) -> None
         fb_payload = fb_res.structured_content or json.loads(fb_res.content[0].text)
         assert fb_payload["ok"] is True
         assert fb_payload["data"]["signal"] == "watch"
+
+
+@pytest.mark.asyncio
+async def test_run_enrichment_batch_releases_write_lock_and_enforces_timeout(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import threading
+    import time
+
+    home = tmp_path / "lock-wb"
+    settings = Settings(home=home, workbench_asr_backend="local_faster_whisper")
+    repo = Repository(Database(home / "intel.db"))
+    repo.initialize()
+    wb = WorkbenchService(settings, repo)
+
+    now = _now_iso()
+    with repo.transaction() as conn:
+        item_id = repo.create_item({"title": "Blocking ASR test"}, now=now, conn=conn)
+        src_id, _ = repo.upsert_source(
+            item_id,
+            {
+                "source_type": "youtube_video",
+                "source_uid": "lockTest123",
+                "external_id": "lockTest123",
+                "url": "https://www.youtube.com/watch?v=lockTest123",
+                "title": "Blocking ASR test",
+                "feed": "youtube",
+                "metadata": {},
+            },
+            now=now,
+            conn=conn,
+        )
+    job = wb.enqueue_enrichment(src_id, stage="asr", priority=10)
+
+    handler_started = threading.Event()
+    write_succeeded_during_handler = threading.Event()
+
+    def slow_sync_enrich(_source):
+        handler_started.set()
+        assert write_succeeded_during_handler.wait(timeout=2.0), (
+            "Concurrent SQLite write blocked — write lock was held during enrichment!"
+        )
+        from info_desk.workbench.transcription import EnrichmentResult
+
+        return EnrichmentResult(
+            artifact_type="transcript",
+            format="json_segments",
+            content_text="Off-loop transcript",
+            generator="local_asr:faster_whisper",
+        )
+
+    monkeypatch.setattr(wb, "_enrich_source_sync", slow_sync_enrich)
+
+    import asyncio
+
+    task = asyncio.create_task(wb.run_enrichment_batch(limit=5, budget_sec=5.0))
+    while not handler_started.is_set():
+        await asyncio.sleep(0.01)
+
+    # Must succeed immediately without SQLITE_BUSY because no write lock is held.
+    fb = wb.record_feedback(item_id=item_id, signal="watch", reason="concurrent write")
+    assert fb["signal"] == "watch"
+    write_succeeded_during_handler.set()
+
+    result = await task
+    assert result["done"] == 1
+    with repo.database.read() as conn:
+        status = conn.execute(
+            "SELECT status FROM enrichment_jobs WHERE id = ?", (job["id"],)
+        ).fetchone()[0]
+    assert status == "done"
+
+    # Now verify asyncio.wait_for enforces per_item_timeout_sec for blocking work.
+    with repo.transaction() as conn:
+        src2_id, _ = repo.upsert_source(
+            item_id,
+            {
+                "source_type": "youtube_video",
+                "source_uid": "timeoutT123",
+                "external_id": "timeoutT123",
+                "url": "https://www.youtube.com/watch?v=timeoutT123",
+                "title": "Timeout ASR test",
+                "feed": "youtube",
+                "metadata": {},
+            },
+            now=now,
+            conn=conn,
+        )
+    job2 = wb.enqueue_enrichment(src2_id, stage="asr", priority=10)
+    monkeypatch.setattr(wb, "_enrich_source_sync", lambda _s: time.sleep(0.5))
+    timed_out = await wb.run_enrichment_batch(
+        limit=5, budget_sec=1.0, per_item_timeout_sec=0.05
+    )
+    assert timed_out["failed"] == 1
+    assert timed_out["results"][0]["code"] == "TIMEOUT"
+    with repo.database.read() as conn:
+        row = conn.execute(
+            "SELECT status, last_error_code FROM enrichment_jobs WHERE id = ?", (job2["id"],)
+        ).fetchone()
+    assert tuple(row) == ("failed", "ENRICHMENT_TIMEOUT")
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_asr_reports_errors_and_wires_audio_transcription(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import info_desk.workbench.service as wb_service_mod
+    from info_desk.workbench.artifacts import TranscriptSegment
+    from info_desk.workbench.transcription import EnrichmentResult
+
+    home = tmp_path / "openai-wb"
+    repo = Repository(Database(home / "intel.db"))
+    repo.initialize()
+    now = _now_iso()
+    with repo.transaction() as conn:
+        item_id = repo.create_item({"title": "Podcast Episode"}, now=now, conn=conn)
+        video_src_id, _ = repo.upsert_source(
+            item_id,
+            {
+                "source_type": "youtube_video",
+                "source_uid": "noAudio1234",
+                "external_id": "noAudio1234",
+                "url": "https://www.youtube.com/watch?v=noAudio1234",
+                "title": "No Audio URL",
+                "feed": "youtube",
+                "metadata": {},
+            },
+            now=now,
+            conn=conn,
+        )
+        podcast_src_id, _ = repo.upsert_source(
+            item_id,
+            {
+                "source_type": "podcast_episode",
+                "source_uid": "pod-1",
+                "external_id": "https://cdn.example.org/ep1.mp3",
+                "url": "https://cdn.example.org/ep1",
+                "title": "Podcast Ep 1",
+                "feed": "rss",
+                "metadata": {"audio_url": "https://cdn.example.org/ep1.mp3"},
+            },
+            now=now,
+            conn=conn,
+        )
+
+    # 1. Missing API key -> structured ASR_CONFIG_MISSING (not silent skip).
+    wb_no_key = WorkbenchService(
+        Settings(home=home, workbench_asr_backend="openai_compatible"),
+        repo,
+    )
+    sync_err = wb_no_key.enrich_source(podcast_src_id)
+    assert sync_err["status"] == "failed"
+    assert sync_err["error_code"] == "ASR_CONFIG_MISSING"
+
+    j1 = wb_no_key.enqueue_enrichment(podcast_src_id, stage="asr", priority=10)
+    batch1 = await wb_no_key.run_enrichment_batch(limit=5, budget_sec=5.0)
+    assert batch1["failed"] == 1
+    assert batch1["results"][0]["code"] == "ASR_CONFIG_MISSING"
+    with repo.database.read() as conn:
+        row1 = conn.execute(
+            "SELECT status, last_error_code, next_retry_at FROM enrichment_jobs WHERE id = ?",
+            (j1["id"],),
+        ).fetchone()
+    assert tuple(row1) == ("failed", "ASR_CONFIG_MISSING", None)
+
+    # 2. Key set, no audio_url -> ASR_BACKEND_UNSUPPORTED.
+    class FakeHttp:
+        async def get(self, url: str) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=b"fake-mp3-bytes",
+                headers={"content-type": "audio/mpeg"},
+                request=httpx.Request("GET", url),
+            )
+
+    wb_with_key = WorkbenchService(
+        Settings(
+            home=home,
+            workbench_asr_backend="openai_compatible",
+            workbench_asr_api_key="test-key",
+            workbench_asr_endpoint="https://asr.example.test/v1",
+        ),
+        repo,
+        http_client=FakeHttp(),
+    )
+    sync_unsup = wb_with_key.enrich_source(video_src_id)
+    assert sync_unsup["status"] == "failed"
+    assert sync_unsup["error_code"] == "ASR_BACKEND_UNSUPPORTED"
+
+    j2 = wb_with_key.enqueue_enrichment(video_src_id, stage="asr", priority=10)
+    batch2 = await wb_with_key.run_enrichment_batch(limit=5, budget_sec=5.0)
+    assert batch2["failed"] == 1
+    assert batch2["results"][0]["code"] == "ASR_BACKEND_UNSUPPORTED"
+    with repo.database.read() as conn:
+        row2 = conn.execute(
+            "SELECT last_error_code FROM enrichment_jobs WHERE id = ?", (j2["id"],)
+        ).fetchone()
+    assert row2[0] == "ASR_BACKEND_UNSUPPORTED"
+
+    # 3. Key set + audio_url -> calls OpenAICompatibleAsrBackend and stores segments + artifact.
+    class SpyOpenAIAsr:
+        def __init__(self, *, api_key: str, base_url: str):
+            assert api_key == "test-key"
+            assert base_url == "https://asr.example.test/v1"
+
+        async def transcribe_bytes(self, audio_bytes: bytes, **_kwargs):
+            assert audio_bytes == b"fake-mp3-bytes"
+            return EnrichmentResult(
+                artifact_type="transcript",
+                format="json_segments",
+                content_text="Hello podcast listener",
+                segments=[TranscriptSegment(start=12.0, duration=4.0, text="Hello podcast listener")],
+                generator="openai_compatible_asr:whisper-1",
+                language="en",
+            )
+
+    monkeypatch.setattr(wb_service_mod, "OpenAICompatibleAsrBackend", SpyOpenAIAsr)
+    with repo.transaction() as conn:
+        conn.execute(
+            "UPDATE enrichment_jobs SET status = 'pending', attempts = 0 WHERE id = ?",
+            (j1["id"],),
+        )
+    batch3 = await wb_with_key.run_enrichment_batch(limit=5, budget_sec=5.0)
+    assert batch3["done"] == 1
+    chunks = wb_with_key.query_artifact_chunks(podcast_src_id, query="listener")
+    assert len(chunks["chunks"]) == 1
+    assert chunks["chunks"][0]["start"] == 12.0

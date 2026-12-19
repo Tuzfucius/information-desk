@@ -48,7 +48,7 @@ EXTERNAL_READ_ANNOTATIONS = ToolAnnotations(
 LOCAL_WRITE_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=False,
     destructiveHint=False,
-    idempotentHint=True,
+    idempotentHint=False,
     openWorldHint=False,
 )
 LOCAL_WRITE_EXTERNAL_ANNOTATIONS = ToolAnnotations(
