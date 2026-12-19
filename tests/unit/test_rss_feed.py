@@ -304,3 +304,43 @@ async def test_rss_inspect_article_html_and_feed_xml() -> None:
     assert "feed_xml" in feed.signals
     assert feed.source.metadata["entry_count"] == 3
     assert feed.content_excerpt is not None
+
+
+@pytest.mark.asyncio
+async def test_rss_multiple_enclosures_and_unsafe_enclosure_schemes() -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Mixed Enclosures</title>
+        <item>
+          <guid>ep-multi</guid>
+          <title>Image Before Audio</title>
+          <link>https://podcast.example.org/ep/multi</link>
+          <pubDate>Thu, 01 Jan 2026 12:00:00 GMT</pubDate>
+          <enclosure url="https://cdn.example.org/cover.jpg" type="image/jpeg" length="100"/>
+          <enclosure url="https://cdn.example.org/ep-multi.mp3" type="audio/mpeg" length="500"/>
+        </item>
+        <item>
+          <guid>ep-unsafe</guid>
+          <title>Unsafe Audio Scheme</title>
+          <link>https://podcast.example.org/ep/unsafe</link>
+          <pubDate>Thu, 01 Jan 2026 13:00:00 GMT</pubDate>
+          <enclosure url="javascript:alert(1).mp3" type="audio/mpeg" length="10"/>
+        </item>
+      </channel>
+    </rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=xml, request=request)
+
+    async with _make_client(handler) as client:
+        page = await RssFeedAdapter(client).discover(
+            {"feed_url": "https://podcast.example.org/mixed.xml"},
+            (datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)),
+        )
+
+    assert len(page.records) == 2
+    assert page.records[0].source_type == "podcast_episode"
+    assert page.records[0].metadata["audio_url"] == "https://cdn.example.org/ep-multi.mp3"
+    assert page.records[1].source_type == "rss_entry"
+    assert "audio_url" not in page.records[1].metadata

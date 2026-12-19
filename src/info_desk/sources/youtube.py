@@ -262,6 +262,8 @@ def _extract_video_id(target: str) -> str:
         parsed.scheme != "https"
         or parsed.hostname not in YOUTUBE_HOSTS
         or parsed.port is not None
+        or parsed.username is not None
+        or parsed.password is not None
     ):
         raise AdapterError(
             "INVALID_TARGET", "Only official YouTube HTTPS URLs and video IDs are supported."

@@ -102,6 +102,7 @@ def test_youtube_capabilities_and_target_matching() -> None:
     assert matches_youtube_url(f"https://youtu.be/{VIDEO_ID}") is True
     assert matches_youtube_url(f"https://www.youtube.com/shorts/{VIDEO_ID}") is True
     assert matches_youtube_url(f"http://www.youtube.com/watch?v={VIDEO_ID}") is False
+    assert matches_youtube_url(f"https://user:pass@www.youtube.com/watch?v={VIDEO_ID}") is False
     assert matches_youtube_url("https://evil.example.org/watch?v=dQw4w9WgXcQ") is False
     assert matches_youtube_url("too-short") is False
 

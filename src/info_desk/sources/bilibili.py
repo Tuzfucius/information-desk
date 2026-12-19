@@ -142,9 +142,9 @@ class BilibiliAdapter:
             "transcript_status": raw.get("transcript_status") or "needs_asr",
         }
         if raw.get("pic") or raw.get("cover"):
-            metadata["thumbnail_url"] = _normalize_https_url(
-                str(raw.get("pic") or raw.get("cover"))
-            )
+            thumb = _normalize_https_url(str(raw.get("pic") or raw.get("cover")))
+            if thumb:
+                metadata["thumbnail_url"] = thumb
         if raw.get("tname"):
             metadata["category"] = clean_text(raw["tname"], 100)
         if raw.get("transcript_segments") is not None:
@@ -428,6 +428,8 @@ def _extract_bvid(target: str) -> str:
         parsed.scheme != "https"
         or parsed.hostname not in BILIBILI_HOSTS
         or parsed.port is not None
+        or parsed.username is not None
+        or parsed.password is not None
     ):
         raise AdapterError(
             "INVALID_TARGET", "Only official Bilibili HTTPS video URLs and BV IDs are supported."
@@ -467,10 +469,20 @@ def _normalize_https_url(raw: str) -> str | None:
     if not stripped:
         return None
     if stripped.startswith("//"):
-        return f"https:{stripped}"
-    if stripped.startswith("http://"):
-        return f"https://{stripped.removeprefix('http://')}"
-    return stripped
+        candidate = f"https:{stripped}"
+    elif stripped.startswith("http://"):
+        candidate = f"https://{stripped.removeprefix('http://')}"
+    else:
+        candidate = stripped
+    parsed = urlparse(candidate)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    return candidate
 
 
 def _parse_subtitle_body(payload: Any) -> list[dict[str, Any]]:

@@ -130,6 +130,7 @@ def test_bilibili_capabilities_and_target_matching() -> None:
     assert matches_bilibili_url(f"https://www.bilibili.com/video/{BVID}/") is True
     assert matches_bilibili_url(f"https://bilibili.com/video/{BVID}?p=1") is True
     assert matches_bilibili_url(f"http://www.bilibili.com/video/{BVID}") is False
+    assert matches_bilibili_url(f"https://user:pass@www.bilibili.com/video/{BVID}") is False
     assert matches_bilibili_url("https://www.bilibili.com/bangumi/play/ss123") is False
     assert matches_bilibili_url("not-a-bv-id") is False
 
@@ -282,3 +283,12 @@ async def test_bilibili_error_classification_412_429_and_api_codes() -> None:
             assert exc.value.code == expected
             if mid == "429":
                 assert exc.value.retry_after_seconds == 30.0
+
+
+def test_bilibili_rejects_unsafe_thumbnail_url_schemes() -> None:
+    adapter = BilibiliAdapter(_make_client(lambda req: httpx.Response(200, request=req)))
+    for bad_pic in ("javascript:alert(1)", "file:///etc/passwd", "https://u:p@i0.hdslb.com/a.jpg"):
+        src = adapter.normalize({"bvid": BVID, "title": "T", "pic": bad_pic})
+        assert "thumbnail_url" not in src.metadata
+    proto_rel = adapter.normalize({"bvid": BVID, "title": "T", "pic": "//i0.hdslb.com/a.jpg"})
+    assert proto_rel.metadata["thumbnail_url"] == "https://i0.hdslb.com/a.jpg"

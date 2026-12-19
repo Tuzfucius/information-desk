@@ -443,15 +443,15 @@ def _parse_rss_channel(
     feed_title = clean_text(_child_text(channel, "title"), 300) or None
     entries: list[dict[str, Any]] = []
     for item in _iter_children(channel, "item"):
-        enclosure = _find_child(item, "enclosure")
         audio_url: str | None = None
         audio_type: str | None = None
-        if enclosure is not None:
+        for enclosure in _iter_children(item, "enclosure"):
             enc_url = (enclosure.attrib.get("url") or "").strip()
             enc_type = (enclosure.attrib.get("type") or "").strip()
             if enc_url and _is_audio_enclosure(enc_url, enc_type):
                 audio_url = enc_url
                 audio_type = enc_type or None
+                break
 
         content_encoded = item.findtext(CONTENT_ENCODED) or ""
         description = _child_text(item, "description") or ""
@@ -632,6 +632,8 @@ def _stable_uid(guid: str, canonical_link: str, feed_url: str) -> str:
 
 
 def _is_audio_enclosure(url: str, mime_type: str | None) -> bool:
+    if not _looks_like_http_url(url):
+        return False
     if mime_type and mime_type.lower().startswith("audio/"):
         return True
     path = urlparse(url).path.lower()
