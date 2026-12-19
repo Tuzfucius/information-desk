@@ -117,6 +117,16 @@ timeout_sec = 25
 
 接口地址固定为官方 HTTPS 地址。工具名称请参见 [MCP 接口文档](docs/mcp-interface.md)，CLI 示例请参见[运维文档](docs/operations.md)。
 
+## 个人情报工作台与全球/中文媒体信源
+
+除 arXiv、Hugging Face 与 GitHub 外，`information-desk` 还内置基于 MIT 许可证（[LICENSE](LICENSE)）的个人智能体原生情报工作台，支持全球与中文高信噪比媒体信源：
+
+- **偏好与分级订阅**：执行 `info-desk workbench init` 生成 `~/.information-desk/profile.md`（`Focus` / `Boost` / `Mute`）与 `~/.information-desk/subscriptions.toml`（Tier 1/2/3 的 `rss`、`podcast`、`youtube`、`bilibili` 及进程隔离的 `xhs_sidecar`）。
+- **媒体转写与归一化**：支持 YouTube（`ytInitialPlayerResponse` 字幕）与 Bilibili（`/x/player/v2` + 本地 `BILIBILI_SESSDATA` 环境变量及 `fav_ratio` 预过滤）的 L1 零算力字幕路径、播客 RSS 音频附件元数据、可选本地/云端 ASR 回退（`yt-dlp` + `faster-whisper` / `FunASR` / `INFO_DESK_ASR_API_KEY`），以及 `XiaohongshuNoteNormalizer`（`RapidOCR` 多图 OCR 与热评归一化）。
+- **MCP 渐进式披露工作流**：在 `standard` 配置下，AI 智能体依次调用 `workbench_get_radar_candidates` → `workbench_get_story_dossier` → `workbench_get_artifact_outline` → `workbench_query_artifact_chunks` 获取带 `?t=` 时间戳的精准引用，并通过 `workbench_save_briefing` 与 `workbench_record_feedback` 沉淀 Obsidian 简报与调权反馈。
+
+完整配置、开源许可证合规矩阵（宽松许可核心栈与容器隔离的 RSSHub / TrendRadar 等组件）及 MCP 调用指引请参阅[个人智能体原生情报工作台指南](docs/personal-workbench.md)。
+
 ## 开发
 
 ```bash
@@ -149,6 +159,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run --locked pytest -p pytest_asyncio.plugin
 
 ## 文档
 
+- [个人智能体原生情报工作台](docs/personal-workbench.md)
 - [运维](docs/operations.md)
 - [MCP 接口](docs/mcp-interface.md)
 - [添加数据源](docs/adding-a-source.md)

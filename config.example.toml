@@ -4,6 +4,8 @@ database = "intel.db"
 
 [sync]
 feeds = ["arxiv", "hf_papers", "hf_models", "github"]
+# Optional personal-workbench source adapters (configure targets in ~/.information-desk/subscriptions.toml):
+# feeds = ["arxiv", "hf_papers", "hf_models", "github", "rss", "youtube", "bilibili"]
 topics = ["LLM", "Agent", "VLM", "VLA", "Diffusion Policy"]
 refresh_budget_sec = 30
 scheduled_budget_sec = 900
@@ -27,3 +29,14 @@ max_retries = 3
 enabled = true
 endpoint = "https://aihot.news/api/mcp"
 timeout_sec = 25
+
+# Optional Personal Agent-Native Intelligence Workbench settings.
+# Read sensitive tokens from environment variables (never put secrets in config.toml):
+#   BILIBILI_SESSDATA     - Optional Bilibili cookie for L1 official/AI subtitles & favorites/space APIs
+#   INFO_DESK_ASR_API_KEY - Optional API key when asr_backend = "openai_compatible"
+#
+# [workbench]
+# enabled = true
+# briefing_export_dir = "~/Obsidian/InformationDesk"
+# asr_backend = "subtitle_only" # subtitle_only | local_faster_whisper | local_funasr | openai_compatible
+# asr_endpoint = "https://api.openai.com/v1"
