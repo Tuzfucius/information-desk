@@ -114,6 +114,16 @@ timeout_sec = 25
 
 The endpoint is pinned to the official HTTPS URL. See [MCP interface](docs/mcp-interface.md) for tool names and [operations](docs/operations.md) for CLI examples.
 
+## Personal Intelligence Workbench & Global/China Media Sources
+
+Beyond arXiv, Hugging Face, and GitHub, `information-desk` includes an MIT-licensed ([LICENSE](LICENSE)) Personal Agent-Native Intelligence Workbench with global and Chinese high-signal adapters:
+
+- **Profile & tiered subscriptions**: Run `info-desk workbench init` to scaffold `~/.information-desk/profile.md` (`Focus` / `Boost` / `Mute`) and `~/.information-desk/subscriptions.toml` (Tier 1/2/3 entries for `rss`, `podcast`, `youtube`, `bilibili`, and process-isolated `xhs_sidecar`).
+- **Media-to-transcript pipeline**: Zero-compute official/AI subtitle fast paths for YouTube (`ytInitialPlayerResponse` timedtext) and Bilibili (`/x/player/v2` with local `BILIBILI_SESSDATA` env var + `fav_ratio` pre-filtering), Podcast RSS enclosure tracking, optional local/cloud ASR (`yt-dlp` + `faster-whisper` / `FunASR` / `INFO_DESK_ASR_API_KEY`), and `XiaohongshuNoteNormalizer` (`RapidOCR` + top comments).
+- **Progressive disclosure over MCP**: In the `standard` profile, agents inspect low-token `workbench_get_radar_candidates`, drill into `workbench_get_story_dossier`, query timestamped transcript passages via `workbench_get_artifact_outline` -> `workbench_query_artifact_chunks`, and persist Obsidian-ready briefings with `workbench_save_briefing` and `workbench_record_feedback`.
+
+See the [Personal Intelligence Workbench guide](docs/personal-workbench.md) for setup, license hygiene (permissive core vs. container-isolated GPL/AGPL companions such as RSSHub and TrendRadar), and `[workbench]` configuration details.
+
 ## Development
 
 ```bash
@@ -146,6 +156,7 @@ For a user-level systemd timer and independent CLI installation, see [operations
 
 ## Documentation
 
+- [Personal Intelligence Workbench](docs/personal-workbench.md)
 - [Operations](docs/operations.md)
 - [MCP interface](docs/mcp-interface.md)
 - [Adding a source](docs/adding-a-source.md)
