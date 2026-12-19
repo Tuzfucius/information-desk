@@ -164,15 +164,39 @@ class AdapterRegistry(Mapping[str, Any]):
         return cls(registrations)
 
 
-def create_default_registry(http_client: Any, github_token: str | None = None) -> AdapterRegistry:
+def create_workbench_adapters(
+    http_client: Any,
+    *,
+    bilibili_sessdata: str | None = None,
+) -> dict[str, Any]:
+    """Instantiate the personal workbench media and feed adapters."""
+    from .bilibili import BilibiliAdapter
+    from .rss_feed import RssFeedAdapter
+    from .youtube import YouTubeAdapter
+
+    return {
+        "rss": RssFeedAdapter(http_client),
+        "youtube": YouTubeAdapter(http_client),
+        "bilibili": BilibiliAdapter(http_client, sessdata=bilibili_sessdata),
+    }
+
+
+def create_default_registry(
+    http_client: Any,
+    github_token: str | None = None,
+    *,
+    bilibili_sessdata: str | None = None,
+) -> AdapterRegistry:
     from .arxiv import ArxivAdapter
     from .github import GitHubAdapter
     from .hf_models import HuggingFaceModelsAdapter
     from .hf_papers import HuggingFacePapersAdapter
 
-    return AdapterRegistry.from_mapping({
+    adapters: dict[str, Any] = {
         "arxiv": ArxivAdapter(http_client),
         "hf_papers": HuggingFacePapersAdapter(http_client),
         "hf_models": HuggingFaceModelsAdapter(http_client),
         "github": GitHubAdapter(http_client, token=github_token),
-    })
+    }
+    adapters.update(create_workbench_adapters(http_client, bilibili_sessdata=bilibili_sessdata))
+    return AdapterRegistry.from_mapping(adapters)

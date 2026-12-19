@@ -1,0 +1,895 @@
+"""Application service for the Personal Agent-Native Intelligence Workbench."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from info_desk.config import Settings
+from info_desk.exceptions import InfoDeskError, NotFoundError
+from info_desk.platform_utils import ensure_app_private_directory
+from info_desk.storage.repository import Repository
+from info_desk.workbench.artifacts import (
+    ArtifactRepository,
+    TranscriptSegment,
+    build_artifact_outline,
+)
+from info_desk.workbench.artifacts import (
+    query_artifact_chunks as _query_artifact_chunks,
+)
+from info_desk.workbench.curation import (
+    BriefingRecord,
+    build_story_dossier,
+    cluster_stories,
+    export_briefing_markdown,
+    score_item,
+)
+from info_desk.workbench.profile import (
+    UserProfile,
+    load_user_profile,
+    render_default_profile_md,
+    render_default_subscriptions_toml,
+)
+from info_desk.workbench.transcription import (
+    EnrichmentError,
+    EnrichmentResult,
+    LocalAsrBackend,
+    MediaEnrichmentWorker,
+    SubtitlePassThroughBackend,
+)
+
+WORKBENCH_TOOL_NAMES = (
+    "workbench_get_radar_candidates",
+    "workbench_get_story_dossier",
+    "workbench_get_artifact_outline",
+    "workbench_query_artifact_chunks",
+    "workbench_save_briefing",
+    "workbench_record_feedback",
+)
+
+VALID_FEEDBACK_SIGNALS = frozenset({"boost", "mute", "learn", "test", "watch", "skip"})
+VALID_BRIEFING_PERIODS = frozenset({"daily", "weekly", "topic"})
+_OUTLINE_PRIORITY = ("transcript", "ocr", "full_text", "outline", "summary")
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _loads_json(raw: str | None, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return default
+
+
+def _text_to_segments(text: str) -> list[TranscriptSegment]:
+    blocks = [chunk.strip() for chunk in text.splitlines() if chunk.strip()]
+    if not blocks:
+        stripped = text.strip()
+        if not stripped:
+            return []
+        blocks = [stripped]
+    return [TranscriptSegment(start=float(idx), duration=0.0, text=block) for idx, block in enumerate(blocks)]
+
+
+class WorkbenchService:
+    """High-precision intelligence workbench operations over the local SQLite database."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        repository: Repository,
+        *,
+        http_client: Any = None,
+        adapters: Any = None,
+    ) -> None:
+        self.settings = settings
+        self.repository = repository
+        self.http_client = http_client
+        self.adapters = adapters
+        self._subtitle_backend = SubtitlePassThroughBackend()
+
+    def init_workbench_files(self) -> dict[str, Any]:
+        """Create starter profile.md and subscriptions.toml if absent; never overwrite."""
+        home = ensure_app_private_directory(self.settings.home)
+        profile_path = home / "profile.md"
+        subs_path = home / "subscriptions.toml"
+        profile_created = False
+        subs_created = False
+
+        if not profile_path.exists():
+            profile_path.write_text(render_default_profile_md(), encoding="utf-8")
+            profile_created = True
+        if not subs_path.exists():
+            subs_path.write_text(render_default_subscriptions_toml(), encoding="utf-8")
+            subs_created = True
+
+        return {
+            "ok": True,
+            "home": str(home),
+            "profile_path": str(profile_path),
+            "profile_created": profile_created,
+            "subscriptions_path": str(subs_path),
+            "subscriptions_created": subs_created,
+        }
+
+    def persist_source_artifacts(
+        self,
+        source: Mapping[str, Any],
+        *,
+        now: str | None = None,
+    ) -> list[str]:
+        """Persist L1 subtitle transcript or full_text already carried in source metadata."""
+        source_id = source.get("id")
+        if source_id is None:
+            return []
+        metadata = source.get("metadata") if isinstance(source.get("metadata"), Mapping) else {}
+        title = str(source.get("title") or "")
+        ts = now or _now_iso()
+        saved: list[str] = []
+
+        subtitle_result = self._subtitle_backend.extract(metadata, title=title)
+        full_text_raw = metadata.get("full_text")
+        full_text = str(full_text_raw).strip() if isinstance(full_text_raw, str) else ""
+
+        if subtitle_result is None and not full_text:
+            return []
+
+        with self.repository.transaction() as conn:
+            repo = ArtifactRepository(conn, auto_init=False)
+            if subtitle_result is not None:
+                repo.upsert_artifact(
+                    source_id=int(source_id),
+                    artifact_type=subtitle_result.artifact_type,
+                    format=subtitle_result.format,
+                    content_text=subtitle_result.content_text,
+                    language=subtitle_result.language,
+                    outline=subtitle_result.outline,
+                    generator=subtitle_result.generator,
+                    timestamp=ts,
+                )
+                saved.append(subtitle_result.artifact_type)
+            elif full_text:
+                outline = build_artifact_outline(_text_to_segments(full_text), title=title)
+                repo.upsert_artifact(
+                    source_id=int(source_id),
+                    artifact_type="full_text",
+                    format="text",
+                    content_text=full_text,
+                    language=str(metadata.get("language") or "") or None,
+                    outline=outline,
+                    generator="source_metadata",
+                    timestamp=ts,
+                )
+                saved.append("full_text")
+        return saved
+
+    def persist_item_source_artifacts(self, item_id: int, *, now: str | None = None) -> list[str]:
+        """Best-effort L1 artifact persistence for all sources attached to an item."""
+        saved: list[str] = []
+        with self.repository.database.read() as conn:
+            rows = conn.execute(
+                "SELECT id, title, url, metadata_json FROM sources WHERE item_id = ?",
+                (item_id,),
+            ).fetchall()
+        for row in rows:
+            source = {
+                "id": int(row["id"]),
+                "title": row["title"],
+                "url": row["url"],
+                "metadata": _loads_json(row["metadata_json"], {}),
+            }
+            saved.extend(self.persist_source_artifacts(source, now=now))
+        return saved
+
+    def get_radar_candidates(
+        self,
+        *,
+        days: int = 3,
+        focus: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Rank and cluster recent non-ignored items against the local user profile."""
+        if days < 1 or days > 90:
+            raise InfoDeskError("INVALID_ARGUMENT", "days must be between 1 and 90.")
+        if limit < 1 or limit > 50:
+            raise InfoDeskError("INVALID_ARGUMENT", "limit must be between 1 and 50.")
+
+        profile_path = Path(self.settings.home).expanduser() / "profile.md"
+        profile_loaded = profile_path.exists()
+        base_profile = load_user_profile(profile_path)
+        active_profile = self._with_focus_override(base_profile, focus)
+
+        items = self._load_candidate_items(days=days)
+        feedback = self._load_feedback_history()
+        scored_items, breakdowns = self._score_items(items, active_profile, feedback)
+        clusters = cluster_stories(scored_items)
+
+        top_items: list[dict[str, Any]] = []
+        ranked_pairs = sorted(
+            zip(scored_items, breakdowns, strict=True),
+            key=lambda pair: (-pair[1].total_score, -int(pair[0]["item_id"])),
+        )
+        for item, breakdown in ranked_pairs[:limit]:
+            top_items.append(
+                {
+                    "item_id": int(item["item_id"]),
+                    "title": item["title"],
+                    "score": breakdown.total_score,
+                    "score_breakdown": breakdown.model_dump(),
+                    "source_types": sorted(
+                        {
+                            str(s.get("source_type", ""))
+                            for s in item.get("sources", [])
+                            if s.get("source_type")
+                        }
+                    ),
+                    "code_status": item.get("code_status", "unknown"),
+                    "has_transcript": bool(item.get("has_transcript")),
+                    "updated_at": item.get("updated_at"),
+                }
+            )
+
+        return {
+            "profile_loaded": profile_loaded,
+            "window_days": days,
+            "focus": focus.strip() if focus and focus.strip() else None,
+            "total_candidates": len(scored_items),
+            "clusters": [cluster.model_dump() for cluster in clusters[:limit]],
+            "top_items": top_items,
+        }
+
+    def get_story_dossier(
+        self,
+        *,
+        cluster_id: str | None = None,
+        item_id: int | None = None,
+        days: int = 7,
+    ) -> dict[str, Any]:
+        """Build an Agent-ready multi-perspective StoryDossier for a cluster or item."""
+        if not cluster_id and item_id is None:
+            raise InfoDeskError(
+                "INVALID_ARGUMENT",
+                "Provide either cluster_id or item_id.",
+            )
+        if days < 1 or days > 90:
+            raise InfoDeskError("INVALID_ARGUMENT", "days must be between 1 and 90.")
+
+        profile = load_user_profile(self.settings.home)
+        items = self._load_candidate_items(days=days, include_item_id=item_id)
+        feedback = self._load_feedback_history()
+        scored_items, _breakdowns = self._score_items(items, profile, feedback)
+        clusters = cluster_stories(scored_items)
+
+        target_cluster = None
+        if cluster_id:
+            target_cluster = next((c for c in clusters if c.cluster_key == cluster_id), None)
+        elif item_id is not None:
+            target_cluster = next(
+                (c for c in clusters if any(m.item_id == item_id for m in c.members)),
+                None,
+            )
+
+        if target_cluster is None:
+            label = cluster_id if cluster_id else f"item {item_id}"
+            raise NotFoundError(f"Story cluster for {label} was not found.")
+
+        source_ids: list[int] = []
+        member_ids = {m.item_id for m in target_cluster.members}
+        for item in scored_items:
+            if int(item["item_id"]) in member_ids:
+                for src in item.get("sources", []):
+                    if src.get("id") is not None:
+                        source_ids.append(int(src["id"]))
+
+        outlines = self._load_artifact_outlines(source_ids)
+        dossier = build_story_dossier(
+            target_cluster,
+            scored_items,
+            artifact_outlines=outlines,
+        )
+        return dossier.model_dump()
+
+    def get_artifact_outline(self, source_id: int) -> dict[str, Any]:
+        """Return the compact outline for a persisted source artifact."""
+        if source_id <= 0:
+            raise InfoDeskError("INVALID_ARGUMENT", "source_id must be a positive integer.")
+        with self.repository.database.read() as conn:
+            source = self._get_source_row(conn, source_id)
+            if source is None:
+                raise NotFoundError(f"Source {source_id} was not found.")
+            artifacts = ArtifactRepository(conn, auto_init=False).list_artifacts(source_id)
+
+        if not artifacts:
+            raise NotFoundError(f"No artifact found for source {source_id}.")
+
+        chosen = self._select_primary_artifact(artifacts)
+        outline_data = _loads_json(chosen.get("outline_json"), None)
+        if not isinstance(outline_data, dict):
+            segments = self._segments_for_source_and_artifact(source, chosen)
+            outline_data = build_artifact_outline(
+                segments, title=str(source.get("title") or "")
+            ).model_dump()
+
+        return {
+            "source_id": source_id,
+            "source_type": source["source_type"],
+            "title": source["title"],
+            "url": source["url"],
+            "artifact_type": chosen["artifact_type"],
+            "language": chosen.get("language"),
+            "generator": chosen.get("generator") or "",
+            "available_artifact_types": [row["artifact_type"] for row in artifacts],
+            "outline": outline_data,
+        }
+
+    def query_artifact_chunks(
+        self,
+        source_id: int,
+        *,
+        query: str | None = None,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """Retrieve bounded chunks from a source artifact with ?t= timestamp deep links."""
+        if source_id <= 0:
+            raise InfoDeskError("INVALID_ARGUMENT", "source_id must be a positive integer.")
+        if limit < 1 or limit > 20:
+            raise InfoDeskError("INVALID_ARGUMENT", "limit must be between 1 and 20.")
+        if start_sec is not None and start_sec < 0:
+            raise InfoDeskError("INVALID_ARGUMENT", "start_sec must be non-negative.")
+        if end_sec is not None and end_sec < 0:
+            raise InfoDeskError("INVALID_ARGUMENT", "end_sec must be non-negative.")
+        if start_sec is not None and end_sec is not None and end_sec < start_sec:
+            raise InfoDeskError("INVALID_ARGUMENT", "end_sec must be greater than or equal to start_sec.")
+
+        with self.repository.database.read() as conn:
+            source = self._get_source_row(conn, source_id)
+            if source is None:
+                raise NotFoundError(f"Source {source_id} was not found.")
+            artifacts = ArtifactRepository(conn, auto_init=False).list_artifacts(source_id)
+
+        if not artifacts:
+            raise NotFoundError(f"No artifact found for source {source_id}.")
+
+        chosen = self._select_primary_artifact(artifacts)
+        segments = self._segments_for_source_and_artifact(source, chosen)
+        chunks = _query_artifact_chunks(
+            segments,
+            query=query,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            base_url=source.get("url"),
+            limit=limit,
+        )
+        return {
+            "source_id": source_id,
+            "artifact_type": chosen["artifact_type"],
+            "url": source["url"],
+            "query": query,
+            "chunks": [chunk.model_dump() for chunk in chunks],
+        }
+
+    def save_briefing(
+        self,
+        *,
+        period: str,
+        title: str,
+        content_md: str,
+        window_start: str | None = None,
+        window_end: str | None = None,
+        item_decisions: Mapping[str, str] | None = None,
+        export_obsidian: bool = False,
+        tags: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a briefing, record item decisions as feedback, and optionally export Markdown."""
+        norm_period = period.strip().lower()
+        if norm_period not in VALID_BRIEFING_PERIODS:
+            raise InfoDeskError(
+                "INVALID_ARGUMENT",
+                "period must be one of: daily, weekly, topic.",
+            )
+        clean_title = title.strip()
+        clean_content = content_md.strip()
+        if not clean_title:
+            raise InfoDeskError("INVALID_ARGUMENT", "title must not be empty.")
+        if not clean_content:
+            raise InfoDeskError("INVALID_ARGUMENT", "content_md must not be empty.")
+
+        decisions: dict[str, str] = {}
+        warnings: list[dict[str, Any]] = []
+        created_at = _now_iso()
+        decisions_recorded = 0
+
+        with self.repository.transaction() as conn:
+            if item_decisions:
+                for raw_id, raw_signal in item_decisions.items():
+                    signal = str(raw_signal).strip().lower()
+                    if signal not in VALID_FEEDBACK_SIGNALS:
+                        warnings.append(
+                            {
+                                "code": "INVALID_FEEDBACK_SIGNAL",
+                                "message": f"Skipped unknown decision signal '{raw_signal}' for item '{raw_id}'.",
+                            }
+                        )
+                        continue
+                    try:
+                        item_id = int(raw_id)
+                    except (TypeError, ValueError):
+                        warnings.append(
+                            {
+                                "code": "INVALID_ITEM_ID",
+                                "message": f"Skipped non-integer item_id '{raw_id}'.",
+                            }
+                        )
+                        continue
+                    exists = conn.execute(
+                        "SELECT 1 FROM items WHERE id = ?",
+                        (item_id,),
+                    ).fetchone()
+                    if exists is None:
+                        warnings.append(
+                            {
+                                "code": "ITEM_NOT_FOUND",
+                                "message": f"Skipped decision for missing item {item_id}.",
+                            }
+                        )
+                        continue
+                    decisions[str(item_id)] = signal
+                    conn.execute(
+                        """
+                        INSERT INTO curation_feedback (item_id, signal, reason, created_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (item_id, signal, f"briefing:{clean_title[:100]}", created_at),
+                    )
+                    decisions_recorded += 1
+
+            cursor = conn.execute(
+                """
+                INSERT INTO briefings (
+                    period, title, window_start, window_end, content_md,
+                    item_decisions_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    norm_period,
+                    clean_title,
+                    window_start,
+                    window_end,
+                    clean_content,
+                    json.dumps(decisions, ensure_ascii=False, sort_keys=True),
+                    created_at,
+                ),
+            )
+            briefing_id = int(cursor.lastrowid)
+
+        exported_path: str | None = None
+        if export_obsidian:
+            export_dir = self.settings.workbench_briefing_dir or (
+                Path(self.settings.home).expanduser() / "briefings"
+            )
+            record = BriefingRecord(
+                title=clean_title,
+                period=norm_period,  # type: ignore[arg-type]
+                window_start=window_start,
+                window_end=window_end,
+                content_md=clean_content,
+                tags=list(tags or ["information-desk", norm_period]),
+                source_count=len(decisions),
+                item_decisions=decisions,
+                created_at=created_at,
+            )
+            exported_path = str(export_briefing_markdown(record, export_dir))
+
+        result: dict[str, Any] = {
+            "briefing_id": briefing_id,
+            "period": norm_period,
+            "title": clean_title,
+            "created_at": created_at,
+            "decisions_recorded": decisions_recorded,
+            "exported_path": exported_path,
+        }
+        if warnings:
+            result["warnings"] = warnings
+        return result
+
+    def record_feedback(
+        self,
+        *,
+        item_id: int,
+        signal: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Validate and persist curation feedback for an item."""
+        if item_id <= 0:
+            raise InfoDeskError("INVALID_ARGUMENT", "item_id must be a positive integer.")
+        norm_signal = signal.strip().lower()
+        if norm_signal not in VALID_FEEDBACK_SIGNALS:
+            raise InfoDeskError(
+                "INVALID_ARGUMENT",
+                "signal must be one of: boost, mute, learn, test, watch, skip.",
+            )
+        if self.repository.get_item(item_id) is None:
+            raise NotFoundError(f"Item {item_id} was not found.")
+
+        created_at = _now_iso()
+        clean_reason = reason.strip()[:500]
+        with self.repository.transaction() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO curation_feedback (item_id, signal, reason, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (item_id, norm_signal, clean_reason, created_at),
+            )
+            feedback_id = int(cursor.lastrowid)
+
+        return {
+            "feedback_id": feedback_id,
+            "item_id": item_id,
+            "signal": norm_signal,
+            "reason": clean_reason,
+            "created_at": created_at,
+        }
+
+    def enqueue_enrichment(
+        self,
+        source_id: int,
+        *,
+        stage: str = "subtitle",
+        priority: int = 50,
+    ) -> dict[str, Any]:
+        with self.repository.transaction() as conn:
+            return ArtifactRepository(conn, auto_init=False).enqueue_job(
+                source_id,
+                stage,  # type: ignore[arg-type]
+                priority=priority,
+                timestamp=_now_iso(),
+            )
+
+    def enrich_source(self, source_id: int) -> dict[str, Any]:
+        """Run L1 subtitle/full_text pass-through or configured local ASR for one source."""
+        with self.repository.database.read() as conn:
+            source = self._get_source_row(conn, source_id)
+        if source is None:
+            raise NotFoundError(f"Source {source_id} was not found.")
+
+        try:
+            outcome = self._enrich_source_sync(source)
+        except EnrichmentError as exc:
+            return {
+                "source_id": source_id,
+                "status": "failed",
+                "error_code": exc.code,
+                "message": str(exc),
+            }
+
+        if outcome is None:
+            return {
+                "source_id": source_id,
+                "status": "skipped",
+                "artifact_type": None,
+                "generator": None,
+            }
+
+        self._store_enrichment_result(source_id, outcome)
+        return {
+            "source_id": source_id,
+            "status": "done",
+            "artifact_type": outcome.artifact_type,
+            "generator": outcome.generator,
+            "warnings": list(outcome.warnings),
+        }
+
+    async def run_enrichment_batch(
+        self,
+        *,
+        limit: int = 10,
+        budget_sec: float = 60.0,
+    ) -> dict[str, Any]:
+        """Process queued enrichment jobs within bounded limits and time budget."""
+        if limit < 1 or limit > 100:
+            raise InfoDeskError("INVALID_ARGUMENT", "limit must be between 1 and 100.")
+        if budget_sec <= 0 or budget_sec > 3600:
+            raise InfoDeskError("INVALID_ARGUMENT", "budget_sec must be between 0 and 3600.")
+
+        def _handler(job: dict[str, Any]) -> EnrichmentResult | None:
+            with self.repository.database.read() as read_conn:
+                source = self._get_source_row(read_conn, int(job["source_id"]))
+            if source is None:
+                return None
+            return self._enrich_source_sync(source)
+
+        with self.repository.transaction() as conn:
+            worker = MediaEnrichmentWorker(
+                ArtifactRepository(conn, auto_init=False),
+                _handler,
+                time_budget_sec=budget_sec,
+                per_item_timeout_sec=min(budget_sec, 30.0),
+                max_jobs=limit,
+            )
+            return await worker.run_batch(now=_now_iso())
+
+    def _enrich_source_sync(self, source: Mapping[str, Any]) -> EnrichmentResult | None:
+        metadata = source.get("metadata") if isinstance(source.get("metadata"), Mapping) else {}
+        title = str(source.get("title") or "")
+
+        subtitle = self._subtitle_backend.extract(metadata, title=title)
+        if subtitle is not None:
+            return subtitle
+
+        full_text_raw = metadata.get("full_text")
+        if isinstance(full_text_raw, str) and full_text_raw.strip():
+            full_text = full_text_raw.strip()
+            outline = build_artifact_outline(_text_to_segments(full_text), title=title)
+            return EnrichmentResult(
+                artifact_type="full_text",
+                format="text",
+                content_text=full_text,
+                segments=[],
+                outline=outline,
+                generator="source_metadata",
+                language=str(metadata.get("language") or "") or None,
+                trust="untrusted_external",
+            )
+
+        backend_mode = self.settings.workbench_asr_backend
+        if backend_mode in {"local_faster_whisper", "local_funasr"}:
+            engine = "faster_whisper" if backend_mode == "local_faster_whisper" else "funasr"
+            media_url = str(metadata.get("audio_url") or source.get("url") or "").strip()
+            if not media_url:
+                return None
+            asr = LocalAsrBackend(engine=engine)  # type: ignore[arg-type]
+            return asr.transcribe_url(media_url, title=title)
+
+        return None
+
+    def _store_enrichment_result(self, source_id: int, outcome: EnrichmentResult) -> None:
+        ts = _now_iso()
+        with self.repository.transaction() as conn:
+            ArtifactRepository(conn, auto_init=False).upsert_artifact(
+                source_id=source_id,
+                artifact_type=outcome.artifact_type,
+                format=outcome.format,
+                content_text=outcome.content_text,
+                language=outcome.language,
+                outline=outcome.outline,
+                generator=outcome.generator,
+                timestamp=ts,
+            )
+            if outcome.segments:
+                row = conn.execute(
+                    "SELECT metadata_json FROM sources WHERE id = ?",
+                    (source_id,),
+                ).fetchone()
+                if row is not None:
+                    meta = _loads_json(row["metadata_json"], {})
+                    meta["transcript_segments"] = [seg.model_dump() for seg in outcome.segments]
+                    meta["transcript_status"] = "fetched_asr"
+                    if outcome.language:
+                        meta["subtitle_language"] = outcome.language
+                    conn.execute(
+                        "UPDATE sources SET metadata_json = ? WHERE id = ?",
+                        (json.dumps(meta, ensure_ascii=False, sort_keys=True), source_id),
+                    )
+
+    def _load_candidate_items(
+        self,
+        *,
+        days: int,
+        include_item_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds").replace(
+            "+00:00", "Z"
+        )
+        with self.repository.database.read() as conn:
+            params: list[Any] = [cutoff, cutoff]
+            extra_clause = ""
+            if include_item_id is not None:
+                extra_clause = " OR i.id = ?"
+                params.append(include_item_id)
+            item_rows = conn.execute(
+                f"""
+                SELECT i.id AS item_id, i.title, i.summary, i.category, i.triage_status,
+                       i.is_watched, i.code_status, i.notes, i.first_seen_at,
+                       i.last_seen_at, i.updated_at, i.revision
+                FROM items i
+                WHERE i.triage_status != 'ignored'
+                  AND (i.updated_at >= ? OR i.first_seen_at >= ?{extra_clause})
+                ORDER BY i.updated_at DESC, i.id DESC
+                """,
+                params,
+            ).fetchall()
+            if not item_rows:
+                return []
+
+            item_ids = [int(row["item_id"]) for row in item_rows]
+            placeholders = ", ".join("?" for _ in item_ids)
+
+            src_rows = conn.execute(
+                f"""
+                SELECT id, item_id, source_type, source_uid, external_id, url,
+                       title, description, published_at, source_updated_at, metadata_json
+                FROM sources
+                WHERE item_id IN ({placeholders})
+                ORDER BY id ASC
+                """,
+                item_ids,
+            ).fetchall()
+
+            source_ids = [int(row["id"]) for row in src_rows]
+            links_by_source: dict[int, list[dict[str, Any]]] = {}
+            artifact_sources: set[int] = set()
+            if source_ids:
+                s_placeholders = ", ".join("?" for _ in source_ids)
+                for lrow in conn.execute(
+                    f"""
+                    SELECT from_source_id, target_source_type, target_external_id,
+                           target_url, relation_type, evidence_level, evidence_origin
+                    FROM source_links
+                    WHERE from_source_id IN ({s_placeholders})
+                    """,
+                    source_ids,
+                ).fetchall():
+                    links_by_source.setdefault(int(lrow["from_source_id"]), []).append(dict(lrow))
+                for arow in conn.execute(
+                    f"""
+                    SELECT DISTINCT source_id FROM source_artifacts
+                    WHERE source_id IN ({s_placeholders}) AND artifact_type IN ('transcript', 'full_text', 'ocr')
+                    """,
+                    source_ids,
+                ).fetchall():
+                    artifact_sources.add(int(arow["source_id"]))
+
+        sources_by_item: dict[int, list[dict[str, Any]]] = {}
+        transcript_items: set[int] = set()
+        for row in src_rows:
+            sid = int(row["id"])
+            iid = int(row["item_id"])
+            metadata = _loads_json(row["metadata_json"], {})
+            if sid in artifact_sources or metadata.get("transcript_status") == "fetched_subtitle":
+                transcript_items.add(iid)
+            sources_by_item.setdefault(iid, []).append(
+                {
+                    "id": sid,
+                    "source_type": row["source_type"],
+                    "source_uid": row["source_uid"],
+                    "external_id": row["external_id"],
+                    "url": row["url"],
+                    "title": row["title"],
+                    "description": row["description"],
+                    "published_at": row["published_at"],
+                    "source_updated_at": row["source_updated_at"],
+                    "metadata": metadata,
+                    "extracted_links": links_by_source.get(sid, []),
+                }
+            )
+
+        items: list[dict[str, Any]] = []
+        for row in item_rows:
+            iid = int(row["item_id"])
+            item = dict(row)
+            item["is_watched"] = bool(item["is_watched"])
+            item["sources"] = sources_by_item.get(iid, [])
+            item["has_transcript"] = iid in transcript_items
+            items.append(item)
+        return items
+
+    def _load_feedback_history(self) -> list[dict[str, Any]]:
+        with self.repository.database.read() as conn:
+            rows = conn.execute(
+                "SELECT id, item_id, signal, reason, created_at FROM curation_feedback ORDER BY id DESC LIMIT 1000"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _load_artifact_outlines(self, source_ids: Sequence[int]) -> dict[str, Any]:
+        if not source_ids:
+            return {}
+        unique_ids = sorted({int(sid) for sid in source_ids})
+        placeholders = ", ".join("?" for _ in unique_ids)
+        with self.repository.database.read() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT source_id, artifact_type, language, outline_json
+                FROM source_artifacts
+                WHERE source_id IN ({placeholders})
+                """,
+                unique_ids,
+            ).fetchall()
+        outlines: dict[str, Any] = {}
+        for row in rows:
+            sid = str(row["source_id"])
+            parsed = _loads_json(row["outline_json"], None)
+            if isinstance(parsed, dict) and sid not in outlines:
+                outlines[sid] = {
+                    "artifact_type": row["artifact_type"],
+                    "language": row["language"],
+                    **parsed,
+                }
+        return outlines
+
+    @staticmethod
+    def _with_focus_override(profile: UserProfile, focus: str | None) -> UserProfile:
+        cleaned = focus.strip() if focus else ""
+        if not cleaned:
+            return profile
+        topics = list(profile.focus_topics)
+        if cleaned.lower() not in {t.lower() for t in topics}:
+            topics.append(cleaned)
+        return profile.model_copy(update={"focus_topics": topics})
+
+    @staticmethod
+    def _score_items(
+        items: Sequence[dict[str, Any]],
+        profile: UserProfile,
+        feedback: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[Any]]:
+        scored: list[dict[str, Any]] = []
+        breakdowns: list[Any] = []
+        for item in items:
+            breakdown = score_item(item, profile, feedback)
+            enriched = dict(item)
+            enriched["score"] = breakdown.total_score
+            scored.append(enriched)
+            breakdowns.append(breakdown)
+        return scored, breakdowns
+
+    @staticmethod
+    def _get_source_row(conn: sqlite3.Connection, source_id: int) -> dict[str, Any] | None:
+        row = conn.execute(
+            """
+            SELECT id, item_id, source_type, source_uid, external_id, url,
+                   title, description, published_at, source_updated_at, metadata_json
+            FROM sources WHERE id = ?
+            """,
+            (source_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        source = dict(row)
+        source["metadata"] = _loads_json(source.pop("metadata_json"), {})
+        return source
+
+    @staticmethod
+    def _select_primary_artifact(artifacts: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        by_type = {row["artifact_type"]: row for row in artifacts}
+        for kind in _OUTLINE_PRIORITY:
+            if kind in by_type:
+                return by_type[kind]
+        return artifacts[0]
+
+    @staticmethod
+    def _segments_for_source_and_artifact(
+        source: Mapping[str, Any],
+        artifact: Mapping[str, Any],
+    ) -> list[TranscriptSegment]:
+        metadata = source.get("metadata") if isinstance(source.get("metadata"), Mapping) else {}
+        if artifact.get("artifact_type") == "transcript":
+            raw_segments = metadata.get("transcript_segments")
+            if isinstance(raw_segments, Sequence) and not isinstance(raw_segments, (str, bytes)):
+                segments: list[TranscriptSegment] = []
+                for seg in raw_segments:
+                    if isinstance(seg, Mapping) and str(seg.get("text", "")).strip():
+                        start = max(0.0, float(seg.get("start", 0.0)))
+                        duration = max(0.0, float(seg.get("duration", 0.0)))
+                        speaker = str(seg["speaker"]).strip() if seg.get("speaker") else None
+                        segments.append(
+                            TranscriptSegment(
+                                start=start,
+                                duration=duration,
+                                text=str(seg["text"]).strip(),
+                                speaker=speaker,
+                            )
+                        )
+                if segments:
+                    return segments
+        return _text_to_segments(str(artifact.get("content_text") or ""))

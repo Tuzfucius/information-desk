@@ -34,6 +34,7 @@ from info_desk.workbench.profile import (
     render_default_subscriptions_toml,
 )
 from info_desk.workbench.schema import WORKBENCH_SCHEMA_SQL, ensure_workbench_schema
+from info_desk.workbench.service import WORKBENCH_TOOL_NAMES, WorkbenchService
 from info_desk.workbench.transcription import (
     EnrichmentError,
     EnrichmentResult,
@@ -46,6 +47,7 @@ from info_desk.workbench.transcription import (
 
 __all__ = [
     "WORKBENCH_SCHEMA_SQL",
+    "WORKBENCH_TOOL_NAMES",
     "ArtifactChunk",
     "ArtifactOutline",
     "ArtifactRepository",
@@ -65,6 +67,7 @@ __all__ = [
     "SubtitlePassThroughBackend",
     "TranscriptSegment",
     "UserProfile",
+    "WorkbenchService",
     "XiaohongshuNoteNormalizer",
     "build_artifact_outline",
     "build_story_dossier",

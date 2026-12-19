@@ -67,9 +67,23 @@ def test_v1_database_migrates_once_and_snapshots_existing_event_sources(tmp_path
     repository.initialize()
 
     with repository.database.read() as migrated:
-        assert schema_version(migrated) == 3
+        assert schema_version(migrated) == 4
         assert migrated.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert migrated.execute("PRAGMA foreign_key_check").fetchall() == []
+        tables = {
+            row[0]
+            for row in migrated.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert {
+            "source_artifacts",
+            "enrichment_jobs",
+            "story_clusters",
+            "story_cluster_items",
+            "briefings",
+            "curation_feedback",
+        }.issubset(tables)
         assert migrated.execute(
             "SELECT count(*) FROM change_events WHERE event_key = 'old-event'"
         ).fetchone()[0] == 1

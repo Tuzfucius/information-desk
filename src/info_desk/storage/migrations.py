@@ -4,7 +4,7 @@ import json
 import sqlite3
 from importlib.resources import files
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class SchemaMismatchError(RuntimeError):
@@ -40,10 +40,17 @@ def migrate(connection: sqlite3.Connection) -> None:
             )
             _execute_script(connection, sql)
             current = 3
+        if current == 3:
+            sql = files("info_desk.storage").joinpath("sql/004_workbench.sql").read_text(
+                encoding="utf-8"
+            )
+            _execute_script(connection, sql)
+            current = 4
         if current != SCHEMA_VERSION:
             raise SchemaMismatchError(f"No migration path from schema {current}")
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         _ensure_fts(connection)
+        _ensure_workbench_fts(connection)
         connection.commit()
     except BaseException:
         connection.rollback()
@@ -134,6 +141,16 @@ def _ensure_fts_table(
         message = str(error).lower()
         if not any(token in message for token in error_tokens):
             raise
+
+
+def _ensure_workbench_fts(connection: sqlite3.Connection) -> None:
+    from info_desk.workbench.schema import (
+        _ensure_artifacts_fts,
+        _ensure_artifacts_fts_trigram,
+    )
+
+    if _ensure_artifacts_fts(connection):
+        _ensure_artifacts_fts_trigram(connection)
 
 
 def _snapshot_existing_events(connection: sqlite3.Connection) -> None:

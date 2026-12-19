@@ -43,7 +43,7 @@ def test_cli_direct_init_doctor_status_and_backup(monkeypatch, capsys, tmp_path)
     assert _invoke(monkeypatch, capsys, home, "init")["ok"] is True
     doctor = _invoke(monkeypatch, capsys, home, "doctor")
     assert doctor["ok"] is True
-    assert doctor["schema_version"] == 3
+    assert doctor["schema_version"] == 4
     assert doctor["checks"]["integrity"]["result"] == "ok"
     assert doctor["checks"]["foreign_keys"]["violations"] == 0
     if os.name == "nt":
@@ -54,7 +54,15 @@ def test_cli_direct_init_doctor_status_and_backup(monkeypatch, capsys, tmp_path)
         assert doctor["checks"]["database_permissions"]["mode"] == "0o600"
     status = _invoke(monkeypatch, capsys, home, "status")
     assert {job["last_status"] for job in status["jobs"]} == {"never"}
-    assert len(status["jobs"]) == 4
+    assert {job["feed"] for job in status["jobs"]} == {
+        "arxiv",
+        "hf_papers",
+        "hf_models",
+        "github",
+        "rss",
+        "youtube",
+        "bilibili",
+    }
     backup = _invoke(monkeypatch, capsys, home, "backup", str(tmp_path / "backup.db"))
     assert backup["ok"] is True
 

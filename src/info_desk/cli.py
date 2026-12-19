@@ -153,6 +153,35 @@ def _parser() -> argparse.ArgumentParser:
     attach.add_argument("--item", type=int, required=True)
     dismiss = conflict_actions.add_parser("dismiss", help="Dismiss an incorrect match.")
     dismiss.add_argument("conflict_id", type=int)
+
+    workbench = subparsers.add_parser(
+        "workbench", help="Operate the Personal Agent-Native Intelligence Workbench."
+    )
+    wb_actions = workbench.add_subparsers(dest="workbench_action", required=True)
+    wb_actions.add_parser("init", help="Create starter profile.md and subscriptions.toml if absent.")
+    wb_radar = wb_actions.add_parser("radar", help="Show ranked story clusters and top items.")
+    wb_radar.add_argument("--days", type=int, default=3)
+    wb_radar.add_argument("--focus")
+    wb_radar.add_argument("--limit", type=int, default=10)
+    wb_dossier = wb_actions.add_parser(
+        "dossier", help="Build a multi-perspective dossier for an item or cluster."
+    )
+    wb_dossier_target = wb_dossier.add_mutually_exclusive_group(required=True)
+    wb_dossier_target.add_argument("--item-id", type=int)
+    wb_dossier_target.add_argument("--cluster-id")
+    wb_dossier.add_argument("--days", type=int, default=7)
+    wb_outline = wb_actions.add_parser("outline", help="Show compact artifact outline for a source.")
+    wb_outline.add_argument("source_id", type=int)
+    wb_chunks = wb_actions.add_parser("chunks", help="Query bounded chunks from a source artifact.")
+    wb_chunks.add_argument("source_id", type=int)
+    wb_chunks.add_argument("--query")
+    wb_chunks.add_argument("--start-sec", type=float)
+    wb_chunks.add_argument("--end-sec", type=float)
+    wb_chunks.add_argument("--limit", type=int, default=5)
+    wb_enrich = wb_actions.add_parser("enrich", help="Run L1 subtitle/text or ASR enrichment.")
+    wb_enrich.add_argument("--source-id", type=int)
+    wb_enrich.add_argument("--limit", type=int, default=10)
+    wb_enrich.add_argument("--budget-sec", type=float, default=60.0)
     return parser
 
 
@@ -190,7 +219,7 @@ def main() -> None:
 
     client = None
     try:
-        if args.command in {"init", "doctor", "sync"}:
+        if args.command in {"init", "doctor", "sync", "workbench"}:
             service, repository, client = create_application(
                 settings=settings, initialize=True
             )
@@ -263,7 +292,12 @@ def main() -> None:
             # Transfer cleanup ownership before running so an error cannot close it twice.
             server_client, client = client, None
             _run_and_close(
-                serve(service, profile=args.profile, aihot_enabled=settings.aihot_enabled),
+                serve(
+                    service,
+                    profile=args.profile,
+                    aihot_enabled=settings.aihot_enabled,
+                    workbench_enabled=settings.workbench_enabled,
+                ),
                 server_client,
             )
             return
@@ -406,6 +440,61 @@ def main() -> None:
             if not resolved:
                 raise SystemExit(f"Open conflict {args.conflict_id} was not found.")
             _print({"ok": True, "action": "dismissed", "conflict_id": args.conflict_id})
+            return
+        if args.command == "workbench":
+            wb = getattr(service, "workbench", None)
+            if wb is None:
+                raise InfoDeskError(
+                    "INTEGRATION_DISABLED", "Workbench service is not configured."
+                )
+            if args.workbench_action == "init":
+                _print(wb.init_workbench_files())
+                return
+            if args.workbench_action == "radar":
+                _print(
+                    wb.get_radar_candidates(
+                        days=args.days,
+                        focus=args.focus,
+                        limit=args.limit,
+                    )
+                )
+                return
+            if args.workbench_action == "dossier":
+                _print(
+                    wb.get_story_dossier(
+                        cluster_id=args.cluster_id,
+                        item_id=args.item_id,
+                        days=args.days,
+                    )
+                )
+                return
+            if args.workbench_action == "outline":
+                _print(wb.get_artifact_outline(args.source_id))
+                return
+            if args.workbench_action == "chunks":
+                _print(
+                    wb.query_artifact_chunks(
+                        args.source_id,
+                        query=args.query,
+                        start_sec=args.start_sec,
+                        end_sec=args.end_sec,
+                        limit=args.limit,
+                    )
+                )
+                return
+            if args.source_id is not None:
+                _print(wb.enrich_source(args.source_id))
+                return
+            _print(
+                _run_and_close(
+                    wb.run_enrichment_batch(
+                        limit=args.limit,
+                        budget_sec=args.budget_sec,
+                    ),
+                    client,
+                )
+            )
+            client = None
             return
     except PydanticValidationError:
         _print(

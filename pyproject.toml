@@ -33,6 +33,7 @@ packages = ["src/info_desk"]
 "src/info_desk/storage/sql/001_initial.sql" = "info_desk/storage/sql/001_initial.sql"
 "src/info_desk/storage/sql/002_reliability.sql" = "info_desk/storage/sql/002_reliability.sql"
 "src/info_desk/storage/sql/003_m5_runtime.sql" = "info_desk/storage/sql/003_m5_runtime.sql"
+"src/info_desk/storage/sql/004_workbench.sql" = "info_desk/storage/sql/004_workbench.sql"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -26,6 +26,7 @@ from info_desk.contracts import (
     StatusRequest,
     StatusResponse,
 )
+from info_desk.domain import ToolResponse
 from info_desk.exceptions import InfoDeskError
 from info_desk.integrations.aihot import AIHOT_ENDPOINT, AIHOTClient, register_aihot_tools
 
@@ -44,6 +45,12 @@ EXTERNAL_READ_ANNOTATIONS = ToolAnnotations(
     idempotentHint=True,
     openWorldHint=True,
 )
+LOCAL_WRITE_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
 LOCAL_WRITE_EXTERNAL_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=False,
     destructiveHint=False,
@@ -58,6 +65,7 @@ def create_server(
     profile: str = "standard",
     aihot_enabled: bool = False,
     aihot_client_factory: Any = None,
+    workbench_enabled: bool = False,
 ) -> MCPServer:
     if profile not in {"read-only", "standard"}:
         raise ValueError("profile must be 'read-only' or 'standard'")
@@ -274,6 +282,119 @@ def create_server(
                 or (lambda: AIHOTClient(endpoint=endpoint, timeout_sec=timeout_sec)),
             )
 
+        if workbench_enabled:
+
+            def _require_workbench() -> Any:
+                workbench = getattr(service, "workbench", None)
+                if workbench is None:
+                    raise InfoDeskError(
+                        "INTEGRATION_DISABLED",
+                        "Workbench service is not configured on this server.",
+                    )
+                return workbench
+
+            @server.tool(annotations=LOCAL_READ_ANNOTATIONS)
+            async def workbench_get_radar_candidates(
+                days: Annotated[int, Field(ge=1, le=90)] = 3,
+                focus: Annotated[str, Field(min_length=1, max_length=200)] | None = None,
+                limit: Annotated[int, Field(ge=1, le=50)] = 10,
+            ) -> ToolResponse:
+                """Return ranked story clusters and top scored items using local profile.md."""
+                return await response_for(
+                    ToolResponse,
+                    lambda: _require_workbench().get_radar_candidates(
+                        days=days,
+                        focus=focus,
+                        limit=limit,
+                    ),
+                )
+
+            @server.tool(annotations=LOCAL_READ_ANNOTATIONS)
+            async def workbench_get_story_dossier(
+                cluster_id: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
+                item_id: Annotated[int, Field(gt=0)] | None = None,
+                days: Annotated[int, Field(ge=1, le=90)] = 7,
+            ) -> ToolResponse:
+                """Build a multi-perspective StoryDossier for a cluster or item."""
+                return await response_for(
+                    ToolResponse,
+                    lambda: _require_workbench().get_story_dossier(
+                        cluster_id=cluster_id,
+                        item_id=item_id,
+                        days=days,
+                    ),
+                )
+
+            @server.tool(annotations=LOCAL_READ_ANNOTATIONS)
+            async def workbench_get_artifact_outline(
+                source_id: Annotated[int, Field(gt=0)],
+            ) -> ToolResponse:
+                """Return the compact chapter outline for a persisted source artifact."""
+                return await response_for(
+                    ToolResponse,
+                    lambda: _require_workbench().get_artifact_outline(source_id),
+                )
+
+            @server.tool(annotations=LOCAL_READ_ANNOTATIONS)
+            async def workbench_query_artifact_chunks(
+                source_id: Annotated[int, Field(gt=0)],
+                query: Annotated[str, Field(min_length=1, max_length=200)] | None = None,
+                start_sec: Annotated[float, Field(ge=0)] | None = None,
+                end_sec: Annotated[float, Field(ge=0)] | None = None,
+                limit: Annotated[int, Field(ge=1, le=20)] = 5,
+            ) -> ToolResponse:
+                """Retrieve bounded artifact chunks with clickable ?t= timestamp deep links."""
+                return await response_for(
+                    ToolResponse,
+                    lambda: _require_workbench().query_artifact_chunks(
+                        source_id,
+                        query=query,
+                        start_sec=start_sec,
+                        end_sec=end_sec,
+                        limit=limit,
+                    ),
+                )
+
+            @server.tool(annotations=LOCAL_WRITE_ANNOTATIONS)
+            async def workbench_save_briefing(
+                period: Literal["daily", "weekly", "topic"],
+                title: Annotated[str, Field(min_length=1, max_length=300)],
+                content_md: Annotated[str, Field(min_length=1, max_length=100_000)],
+                window_start: Annotated[str, Field(max_length=64)] | None = None,
+                window_end: Annotated[str, Field(max_length=64)] | None = None,
+                item_decisions: dict[str, str] | None = None,
+                export_obsidian: bool = False,
+            ) -> ToolResponse:
+                """Save a briefing, record item decisions, and optionally export Obsidian Markdown."""
+                return await response_for(
+                    ToolResponse,
+                    lambda: _require_workbench().save_briefing(
+                        period=period,
+                        title=title,
+                        content_md=content_md,
+                        window_start=window_start,
+                        window_end=window_end,
+                        item_decisions=item_decisions,
+                        export_obsidian=export_obsidian,
+                    ),
+                )
+
+            @server.tool(annotations=LOCAL_WRITE_ANNOTATIONS)
+            async def workbench_record_feedback(
+                item_id: Annotated[int, Field(gt=0)],
+                signal: Literal["boost", "mute", "learn", "test", "watch", "skip"],
+                reason: Annotated[str, Field(max_length=500)] = "",
+            ) -> ToolResponse:
+                """Record curation feedback for an item to refine future radar ranking."""
+                return await response_for(
+                    ToolResponse,
+                    lambda: _require_workbench().record_feedback(
+                        item_id=item_id,
+                        signal=signal,
+                        reason=reason,
+                    ),
+                )
+
     return server
 
 
@@ -283,10 +404,12 @@ async def serve(
     profile: str = "standard",
     aihot_enabled: bool = False,
     aihot_client_factory: Any = None,
+    workbench_enabled: bool = False,
 ) -> None:
     await create_server(
         service,
         profile=profile,
         aihot_enabled=aihot_enabled,
         aihot_client_factory=aihot_client_factory,
+        workbench_enabled=workbench_enabled,
     ).run_stdio_async()

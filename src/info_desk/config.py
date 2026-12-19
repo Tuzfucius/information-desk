@@ -6,10 +6,18 @@ import os
 import re
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
 from pydantic import ValidationError as PydanticValidationError
+
+AsrBackendMode = Literal[
+    "subtitle_only",
+    "local_faster_whisper",
+    "local_funasr",
+    "openai_compatible",
+]
 
 
 class Settings(BaseModel):
@@ -37,11 +45,30 @@ class Settings(BaseModel):
     watch_failure_max_hours: int = Field(default=24, ge=1, le=720)
     sync_max_window_splits: int = Field(default=16, ge=0, le=32)
     sync_max_segments_per_run: int = Field(default=100, ge=1, le=10000)
-    github_token: str | None = None
-    hf_token: str | None = None
+    github_token: str | None = Field(default=None, repr=False)
+    hf_token: str | None = Field(default=None, repr=False)
+    bilibili_sessdata: str | None = Field(default=None, repr=False)
     aihot_enabled: bool = True
     aihot_endpoint: str = "https://aihot.news/api/mcp"
     aihot_timeout_sec: float = Field(default=25, gt=0, le=120)
+    workbench_enabled: bool = True
+    workbench_briefing_dir: Path | None = None
+    workbench_asr_backend: AsrBackendMode = "subtitle_only"
+    workbench_asr_endpoint: str | None = None
+    workbench_asr_api_key: str | None = Field(default=None, repr=False)
+
+    @field_validator("workbench_asr_endpoint")
+    @classmethod
+    def validate_workbench_asr_endpoint(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        parsed = urlparse(stripped)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("workbench asr_endpoint must use http or https with a host")
+        return stripped
 
     @field_validator("aihot_endpoint")
     @classmethod
@@ -87,6 +114,7 @@ def load_settings(config_path: Path | None = None) -> Settings:
     http = raw.get("http", {})
     sync = raw.get("sync", {})
     aihot = raw.get("aihot", {})
+    workbench = raw.get("workbench", {})
     configured_home = os.environ.get("INFO_DESK_HOME", data.get("home", home))
     values = {
         "home": Path(configured_home).expanduser(),
@@ -117,9 +145,19 @@ def load_settings(config_path: Path | None = None) -> Settings:
         "sync_max_segments_per_run": sync.get("max_segments_per_run", 100),
         "github_token": os.environ.get("GITHUB_TOKEN"),
         "hf_token": os.environ.get("HF_TOKEN"),
+        "bilibili_sessdata": os.environ.get("BILIBILI_SESSDATA"),
         "aihot_enabled": aihot.get("enabled", True),
         "aihot_endpoint": aihot.get("endpoint", "https://aihot.news/api/mcp"),
         "aihot_timeout_sec": aihot.get("timeout_sec", 25),
+        "workbench_enabled": workbench.get("enabled", True),
+        "workbench_briefing_dir": (
+            Path(workbench["briefing_export_dir"]).expanduser()
+            if workbench.get("briefing_export_dir")
+            else None
+        ),
+        "workbench_asr_backend": workbench.get("asr_backend", "subtitle_only"),
+        "workbench_asr_endpoint": workbench.get("asr_endpoint"),
+        "workbench_asr_api_key": os.environ.get("INFO_DESK_ASR_API_KEY"),
     }
     try:
         return Settings.model_validate(values)

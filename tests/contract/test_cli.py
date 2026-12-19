@@ -46,7 +46,7 @@ def test_cli_initializes_diagnoses_and_serializes_offline_results(tmp_path) -> N
     doctor_data = json.loads(doctor.stdout)
     assert doctor.returncode == 0
     assert doctor_data["ok"] is True
-    assert doctor_data["schema_version"] == 3
+    assert doctor_data["schema_version"] == 4
 
     search = _run(home, "search", "--keyword", "Diffusion Policy")
     assert search.returncode == 0
