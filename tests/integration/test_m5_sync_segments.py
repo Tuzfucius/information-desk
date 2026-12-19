@@ -54,9 +54,9 @@ def _engine(settings, repository, adapter):
 
 
 def _records(adapter: WindowPages, window: tuple[datetime, datetime]) -> None:
-    split = SyncEngine._split_window(window, 86_400)[0][1]
-    left_time = split - timedelta(hours=12)
-    right_time = split + timedelta(hours=12)
+    left_window, right_window = SyncEngine._split_window(window, 86_400)
+    left_time = left_window[0] + (left_window[1] - left_window[0]) / 2
+    right_time = right_window[0] + (right_window[1] - right_window[0]) / 2
     for number in range(adapter.count):
         published = left_time if number < adapter.count // 2 else right_time
         uid = f"2611.{number:05d}"
