@@ -159,10 +159,18 @@ def _parser() -> argparse.ArgumentParser:
     )
     wb_actions = workbench.add_subparsers(dest="workbench_action", required=True)
     wb_actions.add_parser("init", help="Create starter profile.md and subscriptions.toml if absent.")
+    wb_actions.add_parser("profile", help="Show parsed local profile.md tracks, context, and review lens.")
     wb_radar = wb_actions.add_parser("radar", help="Show ranked story clusters and top items.")
     wb_radar.add_argument("--days", type=int, default=3)
     wb_radar.add_argument("--focus")
     wb_radar.add_argument("--limit", type=int, default=10)
+    wb_deep = wb_actions.add_parser(
+        "deep-fetch", help="Fetch full text, GitHub README/tree, or article body for top items."
+    )
+    wb_deep.add_argument("--item-id", action="append", type=int, dest="item_ids")
+    wb_deep.add_argument("--days", type=int, default=7)
+    wb_deep.add_argument("--top-n", type=int, default=5)
+    wb_deep.add_argument("--force", action="store_true")
     wb_dossier = wb_actions.add_parser(
         "dossier", help="Build a multi-perspective dossier for an item or cluster."
     )
@@ -460,6 +468,9 @@ def main() -> None:
             if args.workbench_action == "init":
                 _print(wb.init_workbench_files())
                 return
+            if args.workbench_action == "profile":
+                _print(wb.get_profile())
+                return
             if args.workbench_action == "radar":
                 _print(
                     wb.get_radar_candidates(
@@ -468,6 +479,20 @@ def main() -> None:
                         limit=args.limit,
                     )
                 )
+                return
+            if args.workbench_action == "deep-fetch":
+                _print(
+                    _run_and_close(
+                        wb.deep_fetch(
+                            item_ids=args.item_ids,
+                            days=args.days,
+                            top_n=args.top_n,
+                            force=args.force,
+                        ),
+                        client,
+                    )
+                )
+                client = None
                 return
             if args.workbench_action == "dossier":
                 _print(

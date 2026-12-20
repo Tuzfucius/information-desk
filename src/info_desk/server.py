@@ -294,18 +294,44 @@ def create_server(
                 return workbench
 
             @server.tool(annotations=LOCAL_READ_ANNOTATIONS)
+            async def workbench_get_profile() -> ToolResponse:
+                """Return local profile.md tracks, current context, and review lens questions."""
+                return await response_for(
+                    ToolResponse,
+                    lambda: _require_workbench().get_profile(),
+                )
+
+            @server.tool(annotations=LOCAL_READ_ANNOTATIONS)
             async def workbench_get_radar_candidates(
                 days: Annotated[int, Field(ge=1, le=90)] = 3,
                 focus: Annotated[str, Field(min_length=1, max_length=200)] | None = None,
                 limit: Annotated[int, Field(ge=1, le=50)] = 10,
             ) -> ToolResponse:
-                """Return ranked story clusters and top scored items using local profile.md."""
+                """Return ranked story clusters and quota-balanced top items using local profile.md."""
                 return await response_for(
                     ToolResponse,
                     lambda: _require_workbench().get_radar_candidates(
                         days=days,
                         focus=focus,
                         limit=limit,
+                    ),
+                )
+
+            @server.tool(annotations=LOCAL_WRITE_EXTERNAL_ANNOTATIONS)
+            async def workbench_deep_fetch(
+                item_ids: Annotated[list[Annotated[int, Field(gt=0)]], Field(min_length=1, max_length=15)] | None = None,
+                days: Annotated[int, Field(ge=1, le=90)] = 7,
+                top_n: Annotated[int, Field(ge=1, le=15)] = 5,
+                force: bool = False,
+            ) -> ToolResponse:
+                """Fetch first-party full text, GitHub README/tree, or article body for top items."""
+                return await response_for(
+                    ToolResponse,
+                    lambda: _require_workbench().deep_fetch(
+                        item_ids=item_ids,
+                        days=days,
+                        top_n=top_n,
+                        force=force,
                     ),
                 )
 

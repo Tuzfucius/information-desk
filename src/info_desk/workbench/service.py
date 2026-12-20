@@ -33,6 +33,12 @@ from info_desk.workbench.curation import (
     cluster_stories,
     export_briefing_markdown,
     score_item,
+    select_quota_radar,
+)
+from info_desk.workbench.deep_fetch import (
+    fetch_article_deep_text,
+    fetch_arxiv_deep_text,
+    fetch_github_deep_text,
 )
 from info_desk.workbench.profile import (
     UserProfile,
@@ -50,7 +56,9 @@ from info_desk.workbench.transcription import (
 )
 
 WORKBENCH_TOOL_NAMES = (
+    "workbench_get_profile",
     "workbench_get_radar_candidates",
+    "workbench_deep_fetch",
     "workbench_get_story_dossier",
     "workbench_get_artifact_outline",
     "workbench_query_artifact_chunks",
@@ -515,6 +523,25 @@ class WorkbenchService:
             "warnings": warnings,
         }
 
+    def get_profile(self) -> dict[str, Any]:
+        """Return structured local profile.md preferences including tracks, context, and review lens."""
+        profile_path = Path(self.settings.home).expanduser() / "profile.md"
+        profile_loaded = profile_path.exists()
+        profile = load_user_profile(profile_path)
+        return {
+            "profile_loaded": profile_loaded,
+            "profile_path": str(profile_path),
+            "has_tracks": profile.has_tracks(),
+            "track_a_topics": profile.track_a_topics,
+            "track_b_topics": profile.track_b_topics,
+            "track_c_topics": profile.track_c_topics,
+            "focus_topics": profile.focus_topics,
+            "current_context": profile.current_context,
+            "review_lens": profile.review_lens,
+            "signal_boosters": profile.signal_boosters,
+            "noise_filters": profile.noise_filters,
+        }
+
     def get_radar_candidates(
         self,
         *,
@@ -538,16 +565,26 @@ class WorkbenchService:
         scored_items, breakdowns = self._score_items(items, active_profile, feedback)
         clusters = cluster_stories(scored_items)
 
-        top_items: list[dict[str, Any]] = []
         ranked_pairs = sorted(
             zip(scored_items, breakdowns, strict=True),
             key=lambda pair: (-pair[1].total_score, -int(pair[0]["item_id"])),
         )
-        for item, breakdown in ranked_pairs[:limit]:
+        quotas_applied = active_profile.has_tracks() and not (focus and focus.strip())
+        if quotas_applied:
+            selected_pairs, track_summary = select_quota_radar(ranked_pairs, limit=limit)
+        else:
+            selected_pairs = ranked_pairs[:limit]
+            track_summary = {"A": 0, "B": 0, "C": 0, "general": 0}
+            for _item, brk in selected_pairs:
+                track_summary[brk.track] = track_summary.get(brk.track, 0) + 1
+
+        top_items: list[dict[str, Any]] = []
+        for item, breakdown in selected_pairs:
             top_items.append(
                 {
                     "item_id": int(item["item_id"]),
                     "title": item["title"],
+                    "track": breakdown.track,
                     "score": breakdown.total_score,
                     "score_breakdown": breakdown.model_dump(),
                     "source_types": sorted(
@@ -567,9 +604,239 @@ class WorkbenchService:
             "profile_loaded": profile_loaded,
             "window_days": days,
             "focus": focus.strip() if focus and focus.strip() else None,
+            "quotas_applied": quotas_applied,
+            "track_summary": track_summary,
             "total_candidates": len(scored_items),
             "clusters": [cluster.model_dump() for cluster in clusters[:limit]],
             "top_items": top_items,
+        }
+
+    async def deep_fetch(
+        self,
+        *,
+        item_ids: Sequence[int] | None = None,
+        days: int = 7,
+        top_n: int = 5,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Stage-2 deep fetch: persist full text/README/article artifacts for top items."""
+        if days < 1 or days > 90:
+            raise InfoDeskError("INVALID_ARGUMENT", "days must be between 1 and 90.")
+        if top_n < 1 or top_n > 15:
+            raise InfoDeskError("INVALID_ARGUMENT", "top_n must be between 1 and 15.")
+
+        if item_ids is not None:
+            target_ids: list[int] = []
+            seen_ids: set[int] = set()
+            for raw_id in item_ids:
+                val = int(raw_id)
+                if val <= 0:
+                    raise InfoDeskError("INVALID_ARGUMENT", "item_ids must contain positive integers.")
+                if val not in seen_ids:
+                    target_ids.append(val)
+                    seen_ids.add(val)
+            target_ids = target_ids[:15]
+        else:
+            radar = self.get_radar_candidates(days=days, limit=top_n)
+            target_ids = [int(row["item_id"]) for row in radar["top_items"]]
+
+        if not target_ids:
+            return {
+                "status": "skipped",
+                "target_item_ids": [],
+                "fetched": 0,
+                "cached": 0,
+                "skipped": 0,
+                "failed": 0,
+                "results": [],
+                "warnings": [],
+            }
+
+        if self.http_client is None:
+            raise InfoDeskError("INTEGRATION_DISABLED", "HTTP client is not configured.")
+
+        fetched = 0
+        cached = 0
+        skipped = 0
+        failed = 0
+        results: list[dict[str, Any]] = []
+        warnings: list[dict[str, Any]] = []
+        now_iso = _now_iso()
+
+        for iid in target_ids:
+            with self.repository.database.read() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, item_id, source_type, source_uid, external_id, url,
+                           title, description, published_at, source_updated_at, metadata_json
+                    FROM sources WHERE item_id = ? ORDER BY id ASC
+                    """,
+                    (iid,),
+                ).fetchall()
+                existing_artifacts: dict[int, set[str]] = {}
+                if rows:
+                    sids = [int(r["id"]) for r in rows]
+                    ph = ", ".join("?" for _ in sids)
+                    for arow in conn.execute(
+                        f"SELECT source_id, artifact_type FROM source_artifacts WHERE source_id IN ({ph})",
+                        sids,
+                    ).fetchall():
+                        existing_artifacts.setdefault(int(arow["source_id"]), set()).add(
+                            str(arow["artifact_type"])
+                        )
+
+            if not rows:
+                skipped += 1
+                results.append({"item_id": iid, "source_id": None, "status": "skipped", "reason": "no_sources"})
+                continue
+
+            for row in rows:
+                sid = int(row["id"])
+                source = {
+                    "id": sid,
+                    "item_id": iid,
+                    "source_type": row["source_type"],
+                    "source_uid": row["source_uid"],
+                    "external_id": row["external_id"],
+                    "url": row["url"],
+                    "title": row["title"],
+                    "description": row["description"],
+                    "metadata": _loads_json(row["metadata_json"], {}),
+                }
+                existing_types = existing_artifacts.get(sid, set())
+                if not force and (existing_types & {"full_text", "transcript"}):
+                    cached += 1
+                    results.append(
+                        {
+                            "item_id": iid,
+                            "source_id": sid,
+                            "source_type": source["source_type"],
+                            "status": "cached",
+                        }
+                    )
+                    continue
+
+                saved_l1 = self.persist_source_artifacts(source, now=now_iso)
+                if saved_l1:
+                    fetched += 1
+                    results.append(
+                        {
+                            "item_id": iid,
+                            "source_id": sid,
+                            "source_type": source["source_type"],
+                            "status": "fetched",
+                            "generator": "source_metadata",
+                            "artifact_types": saved_l1,
+                        }
+                    )
+                    continue
+
+                stype = str(source["source_type"] or "").lower()
+                try:
+                    outcome: tuple[str, str, list[str]] | None = None
+                    if stype in {"arxiv", "hf_paper"}:
+                        outcome = await fetch_arxiv_deep_text(self.http_client, source)
+                    elif stype == "github_repo":
+                        outcome = await fetch_github_deep_text(
+                            self.http_client,
+                            source,
+                            github_token=self.settings.github_token,
+                        )
+                    elif stype in {"rss_entry", "official_blog"}:
+                        outcome = await fetch_article_deep_text(self.http_client, source)
+                    else:
+                        skipped += 1
+                        results.append(
+                            {
+                                "item_id": iid,
+                                "source_id": sid,
+                                "source_type": stype,
+                                "status": "skipped",
+                                "reason": "unsupported_source_type",
+                            }
+                        )
+                        continue
+                except (AdapterError, InfoDeskError, httpx.HTTPError, TimeoutError) as exc:
+                    failed += 1
+                    msg = getattr(exc, "message", str(exc))
+                    warnings.append(
+                        {
+                            "code": getattr(exc, "code", type(exc).__name__),
+                            "item_id": iid,
+                            "source_id": sid,
+                            "message": msg,
+                        }
+                    )
+                    results.append(
+                        {
+                            "item_id": iid,
+                            "source_id": sid,
+                            "source_type": stype,
+                            "status": "failed",
+                            "message": msg,
+                        }
+                    )
+                    continue
+
+                if outcome is None:
+                    skipped += 1
+                    results.append(
+                        {
+                            "item_id": iid,
+                            "source_id": sid,
+                            "source_type": stype,
+                            "status": "skipped",
+                            "reason": "no_deep_content",
+                        }
+                    )
+                    continue
+
+                deep_text, generator, fetch_warnings = outcome
+                for w in fetch_warnings:
+                    warnings.append({"code": w, "item_id": iid, "source_id": sid, "message": w})
+                title = str(source.get("title") or "")
+                outline = build_artifact_outline(_text_to_segments(deep_text), title=title)
+                with self.repository.transaction() as conn:
+                    ArtifactRepository(conn, auto_init=False).upsert_artifact(
+                        source_id=sid,
+                        artifact_type="full_text",
+                        format="markdown",
+                        content_text=deep_text,
+                        language=str(source["metadata"].get("language") or "") or None,
+                        outline=outline,
+                        generator=generator,
+                        timestamp=now_iso,
+                    )
+                fetched += 1
+                results.append(
+                    {
+                        "item_id": iid,
+                        "source_id": sid,
+                        "source_type": stype,
+                        "status": "fetched",
+                        "generator": generator,
+                        "chars": len(deep_text),
+                    }
+                )
+
+        if fetched == 0 and cached == 0 and failed > 0:
+            overall = "failed"
+        elif failed > 0:
+            overall = "partial"
+        elif fetched == 0 and cached == 0:
+            overall = "skipped"
+        else:
+            overall = "success"
+
+        return {
+            "status": overall,
+            "target_item_ids": target_ids,
+            "fetched": fetched,
+            "cached": cached,
+            "skipped": skipped,
+            "failed": failed,
+            "results": results,
+            "warnings": warnings,
         }
 
     def get_story_dossier(

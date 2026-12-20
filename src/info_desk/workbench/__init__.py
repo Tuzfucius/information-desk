@@ -21,6 +21,7 @@ from info_desk.workbench.curation import (
     cluster_stories,
     export_briefing_markdown,
     score_item,
+    select_quota_radar,
 )
 from info_desk.workbench.profile import (
     SubscriptionEntry,
@@ -84,4 +85,5 @@ __all__ = [
     "render_default_profile_md",
     "render_default_subscriptions_toml",
     "score_item",
+    "select_quota_radar",
 ]

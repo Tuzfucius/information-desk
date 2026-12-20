@@ -32,6 +32,36 @@ _SECTION_ALIASES: dict[str, str] = {
     "关注": "focus_topics",
     "重点关注": "focus_topics",
     "研究方向": "focus_topics",
+    "track a": "track_a_topics",
+    "primary": "track_a_topics",
+    "primary focus": "track_a_topics",
+    "core": "track_a_topics",
+    "主航道": "track_a_topics",
+    "主攻方向": "track_a_topics",
+    "核心主线": "track_a_topics",
+    "track b": "track_b_topics",
+    "adjacent": "track_b_topics",
+    "transfer": "track_b_topics",
+    "跨界方法": "track_b_topics",
+    "相邻方向": "track_b_topics",
+    "方法迁移": "track_b_topics",
+    "track c": "track_c_topics",
+    "horizon": "track_c_topics",
+    "breadth": "track_c_topics",
+    "广角视野": "track_c_topics",
+    "视野拓展": "track_c_topics",
+    "跨学科视野": "track_c_topics",
+    "current context": "current_context",
+    "context": "current_context",
+    "active projects": "current_context",
+    "当前上下文": "current_context",
+    "当前课题": "current_context",
+    "在研项目": "current_context",
+    "review lens": "review_lens",
+    "review questions": "review_lens",
+    "questions": "review_lens",
+    "审稿追问": "review_lens",
+    "追问清单": "review_lens",
     "boost": "signal_boosters",
     "boosters": "signal_boosters",
     "signal boosters": "signal_boosters",
@@ -50,14 +80,32 @@ _SECTION_ALIASES: dict[str, str] = {
     "降噪": "noise_filters",
 }
 
+_HEADING_SPLIT_RE = re.compile(r"[:：—–\-|(（]")
+
+
+def _resolve_section_alias(raw_heading: str) -> str | None:
+    title = raw_heading.strip().lower()
+    if title in _SECTION_ALIASES:
+        return _SECTION_ALIASES[title]
+    prefix = _HEADING_SPLIT_RE.split(title, maxsplit=1)[0].strip()
+    return _SECTION_ALIASES.get(prefix)
+
 
 class UserProfile(BaseModel):
     """Structured preferences parsed from profile.md."""
 
     focus_topics: list[str] = Field(default_factory=list)
+    track_a_topics: list[str] = Field(default_factory=list)
+    track_b_topics: list[str] = Field(default_factory=list)
+    track_c_topics: list[str] = Field(default_factory=list)
+    current_context: list[str] = Field(default_factory=list)
+    review_lens: list[str] = Field(default_factory=list)
     signal_boosters: list[str] = Field(default_factory=list)
     noise_filters: list[str] = Field(default_factory=list)
     raw_markdown: str = ""
+
+    def has_tracks(self) -> bool:
+        return bool(self.track_a_topics or self.track_b_topics or self.track_c_topics)
 
 
 class SubscriptionEntry(BaseModel):
@@ -155,10 +203,15 @@ def _strip_bullet_formatting(text: str) -> str:
 
 
 def parse_profile_markdown(markdown: str) -> UserProfile:
-    """Parse Focus, Boost, and Mute bullet sections from Markdown text."""
+    """Parse Focus/Track, Current Context, Review Lens, Boost, and Mute sections."""
     stripped_comments = _HTML_COMMENT_RE.sub("", markdown)
     sections: dict[str, list[str]] = {
         "focus_topics": [],
+        "track_a_topics": [],
+        "track_b_topics": [],
+        "track_c_topics": [],
+        "current_context": [],
+        "review_lens": [],
         "signal_boosters": [],
         "noise_filters": [],
     }
@@ -168,8 +221,7 @@ def parse_profile_markdown(markdown: str) -> UserProfile:
     for line in stripped_comments.splitlines():
         heading = _HEADING_RE.match(line)
         if heading:
-            title = heading.group(1).strip().lower()
-            active_section = _SECTION_ALIASES.get(title)
+            active_section = _resolve_section_alias(heading.group(1))
             continue
         if active_section is None:
             continue
@@ -183,6 +235,11 @@ def parse_profile_markdown(markdown: str) -> UserProfile:
 
     return UserProfile(
         focus_topics=sections["focus_topics"],
+        track_a_topics=sections["track_a_topics"],
+        track_b_topics=sections["track_b_topics"],
+        track_c_topics=sections["track_c_topics"],
+        current_context=sections["current_context"],
+        review_lens=sections["review_lens"],
         signal_boosters=sections["signal_boosters"],
         noise_filters=sections["noise_filters"],
         raw_markdown=markdown,

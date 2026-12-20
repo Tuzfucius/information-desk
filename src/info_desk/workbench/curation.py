@@ -18,6 +18,15 @@ from info_desk.workbench.profile import UserProfile
 ClusterRole = Literal["primary", "supporting", "analysis", "field_signal"]
 SuggestedAction = Literal["Learn", "Test", "Watch", "Skip"]
 BriefingPeriod = Literal["daily", "weekly", "topic"]
+TrackLabel = Literal["A", "B", "C", "general"]
+
+_HORIZON_SOURCE_TYPES = frozenset({
+    "rss_entry",
+    "podcast_episode",
+    "youtube_video",
+    "bilibili_video",
+    "official_blog",
+})
 
 _ARXIV_ID_RE = re.compile(
     r"(?:arxiv\.org/(?:abs|pdf|html)/|arxiv:\s*)(\d{4}\.\d{4,5})(?:v\d+)?",
@@ -69,6 +78,9 @@ class ScoreBreakdown(BaseModel):
     resonance_bonus: float
     noise_penalty: float
     feedback_adjustment: float
+    recency_adjustment: float = 0.0
+    quality_adjustment: float = 0.0
+    track: TrackLabel = "general"
     total_score: float
     reasons: list[str] = Field(default_factory=list)
 
@@ -191,10 +203,61 @@ def _feedback_delta(signal: str) -> float:
     return mapping.get(signal.strip().lower(), 0.0)
 
 
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _best_item_timestamp(data: Mapping[str, Any], sources: Sequence[Mapping[str, Any]]) -> datetime | None:
+    candidates: list[datetime] = []
+    for src in sources:
+        for key in ("published_at", "source_updated_at"):
+            dt = _parse_iso_dt(src.get(key))
+            if dt is not None:
+                candidates.append(dt)
+    if candidates:
+        return max(candidates)
+    for key in ("published_at", "updated_at", "first_seen_at"):
+        dt = _parse_iso_dt(data.get(key))
+        if dt is not None:
+            return dt
+    return None
+
+
+def _match_topic_list(
+    topics: Sequence[str],
+    title_lower: str,
+    text_lower: str,
+    *,
+    title_weight: float,
+    body_weight: float,
+) -> tuple[float, list[str]]:
+    score = 0.0
+    matched: list[str] = []
+    for topic in topics:
+        if _term_matches(topic, title_lower):
+            score += title_weight
+            matched.append(topic)
+        elif _term_matches(topic, text_lower):
+            score += body_weight
+            matched.append(topic)
+    return score, matched
+
+
 def score_item(
     item: Mapping[str, Any] | BaseModel,
     profile: UserProfile | None = None,
     feedback_history: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    now: datetime | None = None,
 ) -> ScoreBreakdown:
     """Compute a deterministic, explainable precision score for one item."""
     data = _item_as_dict(item)
@@ -206,19 +269,46 @@ def score_item(
     text_lower = raw_text.lower()
     title_lower = title.lower()
     reasons: list[str] = []
+    sources = _item_sources(data)
+    source_types = {str(s.get("source_type", "")).lower() for s in sources if s.get("source_type")}
 
-    focus_match = 0.0
-    matched_topics: list[str] = []
-    for topic in active_profile.focus_topics:
-        if _term_matches(topic, title_lower):
-            focus_match += 2.0
-            matched_topics.append(topic)
-        elif _term_matches(topic, text_lower):
-            focus_match += 1.0
-            matched_topics.append(topic)
-    focus_match = min(focus_match, 6.0)
-    if matched_topics:
-        reasons.append(f"focus_topics matched: {', '.join(matched_topics[:5])}")
+    track: TrackLabel = "general"
+    has_tracks = active_profile.has_tracks()
+    if has_tracks:
+        score_a, matched_a = _match_topic_list(
+            active_profile.track_a_topics, title_lower, text_lower, title_weight=3.0, body_weight=1.5
+        )
+        score_b, matched_b = _match_topic_list(
+            active_profile.track_b_topics, title_lower, text_lower, title_weight=2.0, body_weight=1.0
+        )
+        score_c, matched_c = _match_topic_list(
+            active_profile.track_c_topics, title_lower, text_lower, title_weight=1.5, body_weight=0.8
+        )
+        score_f, matched_f = _match_topic_list(
+            active_profile.focus_topics, title_lower, text_lower, title_weight=2.0, body_weight=1.0
+        )
+        focus_match = min(score_a + score_b + score_c + score_f, 7.5)
+        if score_a > 0 and score_a >= score_b:
+            track = "A"
+        elif score_b > 0:
+            track = "B"
+        elif score_c > 0 or bool(source_types & _HORIZON_SOURCE_TYPES):
+            track = "C"
+        if matched_a:
+            reasons.append(f"track A matched: {', '.join(matched_a[:5])}")
+        if matched_b:
+            reasons.append(f"track B matched: {', '.join(matched_b[:5])}")
+        if matched_c:
+            reasons.append(f"track C matched: {', '.join(matched_c[:5])}")
+        if matched_f:
+            reasons.append(f"focus_topics matched: {', '.join(matched_f[:5])}")
+    else:
+        focus_match, matched_topics = _match_topic_list(
+            active_profile.focus_topics, title_lower, text_lower, title_weight=2.0, body_weight=1.0
+        )
+        focus_match = min(focus_match, 6.0)
+        if matched_topics:
+            reasons.append(f"focus_topics matched: {', '.join(matched_topics[:5])}")
 
     tier = _best_tier(data)
     tier_weight = {1: 2.5, 2: 1.5, 3: 0.5}[tier]
@@ -228,8 +318,6 @@ def score_item(
     if data.get("code_status") == "detected":
         evidence_quality += 1.5
         reasons.append("official or linked code detected (+1.5)")
-    sources = _item_sources(data)
-    source_types = {str(s.get("source_type", "")).lower() for s in sources if s.get("source_type")}
     if source_types & {"arxiv", "openreview"}:
         evidence_quality += 0.8
         reasons.append("paper record present (+0.8)")
@@ -247,6 +335,36 @@ def score_item(
             reasons.append(f"high fav_ratio={fav_ratio:.2f} (+0.6)")
             break
     evidence_quality = min(evidence_quality, 4.0)
+
+    quality_adjustment = 0.0
+    if source_types == {"github_repo"}:
+        stars_values = [
+            int(src["metadata"]["stargazers_count"])
+            for src in sources
+            if isinstance(src.get("metadata"), Mapping)
+            and isinstance(src["metadata"].get("stargazers_count"), int)
+            and not isinstance(src["metadata"].get("stargazers_count"), bool)
+        ]
+        if stars_values:
+            max_stars = max(stars_values)
+            if max_stars < 10:
+                quality_adjustment -= 1.5
+                reasons.append(f"low-star standalone repo ({max_stars} stars, -1.5)")
+            elif max_stars >= 200:
+                quality_adjustment += 0.5
+                reasons.append(f"high-traction repo ({max_stars} stars, +0.5)")
+
+    recency_adjustment = 0.0
+    item_dt = _best_item_timestamp(data, sources)
+    if item_dt is not None:
+        ref_now = now or datetime.now(UTC)
+        age_days = (ref_now - item_dt).total_seconds() / 86_400.0
+        if age_days > 30.0:
+            recency_adjustment = -1.2
+            reasons.append(f"stale item ({int(age_days)}d old, -1.2)")
+        elif age_days > 14.0:
+            recency_adjustment = -0.5
+            reasons.append(f"aging item ({int(age_days)}d old, -0.5)")
 
     resonance_bonus = 0.0
     matched_boosters: list[str] = []
@@ -289,7 +407,9 @@ def score_item(
         + evidence_quality
         + resonance_bonus
         + noise_penalty
-        + feedback_adjustment,
+        + feedback_adjustment
+        + recency_adjustment
+        + quality_adjustment,
         4,
     )
     return ScoreBreakdown(
@@ -299,9 +419,63 @@ def score_item(
         resonance_bonus=round(resonance_bonus, 4),
         noise_penalty=round(noise_penalty, 4),
         feedback_adjustment=round(feedback_adjustment, 4),
+        recency_adjustment=round(recency_adjustment, 4),
+        quality_adjustment=round(quality_adjustment, 4),
+        track=track,
         total_score=total,
         reasons=reasons,
     )
+
+
+def select_quota_radar(
+    ranked_pairs: Sequence[tuple[dict[str, Any], ScoreBreakdown]],
+    *,
+    limit: int,
+    quotas: tuple[float, float, float] = (0.5, 0.3, 0.2),
+) -> tuple[list[tuple[dict[str, Any], ScoreBreakdown]], dict[str, int]]:
+    """Select up to `limit` items using A/B/C track quotas with highest-score backfill."""
+    if limit <= 0 or not ranked_pairs:
+        return [], {"A": 0, "B": 0, "C": 0, "general": 0}
+    if limit < 3:
+        chosen = list(ranked_pairs[:limit])
+    else:
+        _q_a, q_b, q_c = quotas
+        slot_c = max(1, round(limit * q_c))
+        slot_b = max(1, round(limit * q_b))
+        slot_a = max(1, limit - slot_b - slot_c)
+        target_slots = {"A": slot_a, "B": slot_b, "C": slot_c}
+
+        by_track: dict[str, list[tuple[dict[str, Any], ScoreBreakdown]]] = {
+            "A": [],
+            "B": [],
+            "C": [],
+            "general": [],
+        }
+        for pair in ranked_pairs:
+            by_track.setdefault(pair[1].track, []).append(pair)
+
+        chosen = []
+        chosen_ids: set[int] = set()
+        for label in ("A", "B", "C"):
+            for pair in by_track[label][: target_slots[label]]:
+                iid = _item_id(pair[0])
+                if iid not in chosen_ids:
+                    chosen.append(pair)
+                    chosen_ids.add(iid)
+
+        if len(chosen) < limit:
+            for pair in ranked_pairs:
+                if len(chosen) >= limit:
+                    break
+                iid = _item_id(pair[0])
+                if iid not in chosen_ids:
+                    chosen.append(pair)
+                    chosen_ids.add(iid)
+
+    counts = {"A": 0, "B": 0, "C": 0, "general": 0}
+    for _item, brk in chosen:
+        counts[brk.track] = counts.get(brk.track, 0) + 1
+    return chosen, counts
 
 
 def _normalize_arxiv_id(value: str) -> str | None:
@@ -500,7 +674,7 @@ def cluster_stories(
             StoryCluster(
                 cluster_key=cluster_key,
                 title=str(lead.get("title", "")).strip(),
-                summary=str(lead.get("summary") or lead.get("description") or "").strip()[:400],
+                summary=str(lead.get("summary") or lead.get("description") or "").strip()[:800],
                 signal_score=signal_score,
                 source_count=len(members),
                 tier_mask=",".join(str(t) for t in tiers),
@@ -522,7 +696,7 @@ def _member_snapshot(data: Mapping[str, Any], member: ClusterMember) -> dict[str
         "role": member.role,
         "score": member.score,
         "title": str(data.get("title", "")).strip(),
-        "summary": str(data.get("summary") or data.get("description") or "").strip()[:500],
+        "summary": str(data.get("summary") or data.get("description") or "").strip()[:1500],
         "source_types": sorted({str(s.get("source_type", "")) for s in sources if s.get("source_type")}),
         "urls": urls,
         "code_status": str(data.get("code_status", "unknown")),
